@@ -586,3 +586,36 @@ class TestConditionalRequests:
         client = make_client(app)
         assert client.get("/x", headers={"if-modified-since": stamp}).status_code == 304
         assert client.get("/x").status_code == 200
+
+
+class TestBodyDecoding:
+    @pytest.mark.parametrize(
+        ("content_type", "body", "expected"),
+        [
+            ("application/x-www-form-urlencoded", b"name=\xff", 400),
+            ("text/plain", b"name=Alice", 415),
+            ("application/x-www-form-urlencoded; charset=iso-8859-1", b"name=caf\xe9", 200),
+        ],
+    )
+    def test_form_decoding(self, app, client, content_type, body, expected):
+        @app.post("/form")
+        async def read_form(req, res: Response):
+            form = await req.form()
+            return res.json({"name": form["name"]})
+
+        response = client.post("/form", data=body, headers={"content-type": content_type})
+        assert response.status_code == expected
+        if expected == 200:
+            assert response.json() == {"name": "caf\xe9"}
+
+    @pytest.mark.parametrize("body", [b"", b'{"items": [1, 2]}'])
+    def test_repeated_json_reads(self, app, client, body):
+        @app.post("/json")
+        async def read_json(req, res: Response):
+            first = await req.json()
+            second = await req.json()
+            return res.json({"value": first, "cached": first is second})
+
+        response = client.post("/json", data=body, headers={"content-type": "application/json"})
+        assert response.status_code == 200
+        assert response.json() == {"value": json.loads(body) if body else None, "cached": True}
