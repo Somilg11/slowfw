@@ -89,6 +89,21 @@ test first and include it.
 `docs/` is incomplete. So is one that does not add a `## [Unreleased]` entry in
 `CHANGELOG.md`.
 
+## Contributor pull-request merge policy
+
+Contributor PRs to master must pass CI, dependency review and workflow lint.
+CodeRabbit must approve the **current** commit and Sourcery must review it.
+A repository admin or maintainer must then submit a GitHub approving review
+on the current commit and post a standalone `/lgtm` comment. The same
+maintainer must do both; a new push or superseded review needs a new sign-off.
+A maintainer can post `/hold` to withdraw sign-off. Automated reviews are not
+a substitute for the maintainer's review.
+
+Maintainer-authored PRs are exempt from the bot and human review/sign-off
+gate; normal CI/security checks still apply. The trusted-base workflow
+checks repository roles via GitHub and never checks out contributor code.
+It does not merge PRs itself.
+
 ## Code style
 
 Enforced by `ruff` — run `make format` and stop thinking about it. Beyond
