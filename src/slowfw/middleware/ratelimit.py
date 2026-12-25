@@ -12,6 +12,7 @@ import threading
 import time
 import typing as t
 
+from ..decorators import never_suspends
 from ..exceptions import TooManyRequests
 from ..request import Request
 from ..response import Response
@@ -39,20 +40,29 @@ class MemoryRateLimitStore:
         now = time.monotonic()
         cutoff = now - window
         with self._lock:
-            if len(self._hits) > self.max_keys:
-                self._evict(cutoff)
+            if key not in self._hits and len(self._hits) >= self.max_keys:
+                self._evict(cutoff, reserve=1)
             timestamps = [ts for ts in self._hits.get(key, ()) if ts > cutoff]
             timestamps.append(now)
             self._hits[key] = timestamps
             reset_in = window - (now - timestamps[0])
             return len(timestamps), max(0.0, reset_in)
 
-    def _evict(self, cutoff: float) -> None:
+    def _evict(self, cutoff: float, *, reserve: int = 0) -> None:
         stale = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
         for key in stale:
             del self._hits[key]
+        # Hard cap: if every bucket is still active, drop the oldest ones so
+        # a high-cardinality attack cannot grow memory without bound.
+        cap = max(0, self.max_keys - reserve)
+        if len(self._hits) > cap:
+            overflow = len(self._hits) - cap
+            oldest = sorted(self._hits.items(), key=lambda item: item[1][-1])[:overflow]
+            for key, _ in oldest:
+                del self._hits[key]
 
 
+@never_suspends
 class RateLimitMiddleware:
     """Reject callers that exceed ``limit`` requests per ``window`` seconds."""
 

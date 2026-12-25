@@ -1,0 +1,54 @@
+name: AI / Agent / MCP Proposal
+description: Propose a generative, agentic, or Model Context Protocol feature.
+title: "[AI/MCP]: "
+labels: ["enhancement", "ai"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping shape `slowfw` into a production-grade AI-first framework!
+        Please check `AGENTS.md` and `docs/growth.md` for our invariants before submitting.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to build with LLMs, agents, or MCP?
+      placeholder: I tried to build X and hit limitation Y...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the API or behaviour you propose.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - LLM Providers & Streaming
+        - Tool Registry & Schema Compilation
+        - Agent Runtime & Memory
+        - MCP Server / Transports
+        - Observability & Evals
+        - Security & Guardrails
+        - Documentation / Examples
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Invariant check
+      options:
+        - label: Works on both WSGI and ASGI (or explicitly documents transport limits)
+          required: false
+        - label: Requires zero new mandatory runtime dependencies (stdlib or optional extra)
+          required: false
+        - label: Compiles/validates schemas at registration rather than per request
+          required: false

@@ -8,6 +8,8 @@ the same commit.
 
 from __future__ import annotations
 
+import html
+import json
 import typing as t
 
 from ._version import __version__
@@ -167,26 +169,29 @@ _DOC_STYLE = """
 
 def swagger_html(openapi_url: str, title: str) -> str:
     """Swagger UI page.  Assets load from a CDN; see the note in the markup."""
+    safe_title = html.escape(title, quote=True)
+    safe_url_html = html.escape(openapi_url, quote=True)
+    safe_url_js = json.dumps(openapi_url).replace("</", r"<\/")
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title} — API reference</title>
+  <title>{safe_title} — API reference</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
   {_DOC_STYLE}
 </head>
 <body>
   <div id="swagger-ui"></div>
   <noscript class="slowfw-offline">
-    This page renders the schema at <code>{openapi_url}</code> with Swagger UI, which is
+    This page renders the schema at <code>{safe_url_html}</code> with Swagger UI, which is
     loaded from a CDN. In an air-gapped environment, fetch that URL directly or
     run <code>python -m slowfw openapi</code>.
   </noscript>
   <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js" crossorigin></script>
   <script>
     window.ui = SwaggerUIBundle({{
-      url: {openapi_url!r},
+      url: {safe_url_js},
       dom_id: '#swagger-ui',
       deepLinking: true,
       persistAuthorization: true,
@@ -199,16 +204,18 @@ def swagger_html(openapi_url: str, title: str) -> str:
 
 def redoc_html(openapi_url: str, title: str) -> str:
     """ReDoc page, for a reference-style read of the same document."""
+    safe_title = html.escape(title, quote=True)
+    safe_url_html = html.escape(openapi_url, quote=True)
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title} — API reference</title>
+  <title>{safe_title} — API reference</title>
   {_DOC_STYLE}
 </head>
 <body>
-  <redoc spec-url="{openapi_url}"></redoc>
+  <redoc spec-url="{safe_url_html}"></redoc>
   <script src="https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js" crossorigin></script>
 </body>
 </html>"""

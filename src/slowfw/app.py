@@ -119,6 +119,9 @@ class SlowAPI:
         self._atexit_registered = False
         self._templates: t.Any = None
         self._openapi_cache: dict[str, t.Any] | None = None
+        self._mcp: t.Any = None
+        self._mcp_path: str = "/mcp"
+        self._mcp_mounted: bool = False
 
         self._error_middleware = ErrorMiddleware(
             debug=debug, handlers=self.exception_handlers, logger=self.logger
@@ -427,6 +430,8 @@ class SlowAPI:
         if self._started:
             return
         self._started = True
+        if self._mcp is not None:
+            self._mcp.recompile(self.container)
         self.check()
         await self.container.startup()
         for hook in self._startup_hooks:
@@ -535,7 +540,7 @@ class SlowAPI:
 
             try:
                 await run_guards(plan.guards, ctx)
-                inner = self._make_handler_call(ctx, plan, executor)
+                inner = self._make_handler_call(ctx, plan, executor, loop)
                 result = await run_interceptors(plan.interceptors, ctx, inner)
                 return self._finalise(result, response, plan)
             finally:
@@ -563,7 +568,11 @@ class SlowAPI:
         return ()
 
     def _make_handler_call(
-        self, ctx: ExecutionContext, plan: _Prepared, executor: Executor
+        self,
+        ctx: ExecutionContext,
+        plan: _Prepared,
+        executor: Executor,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> t.Callable[[], t.Awaitable[t.Any]]:
         async def call() -> t.Any:
             route: Route = ctx.request.scope["route"]
@@ -577,7 +586,9 @@ class SlowAPI:
                 return await executor.call(route.handler, **kwargs)
 
             if route.middlewares:
-                chain = build_chain(route.middlewares, invoke, ctx.request, ctx.response, executor)
+                chain = build_chain(
+                    route.middlewares, invoke, ctx.request, ctx.response, executor, loop
+                )
                 return await chain()
             return await invoke()
 
@@ -647,6 +658,144 @@ class SlowAPI:
         from .server import run as _run
 
         _run(self, host=host, port=port, **options)
+
+    # ------------------------------------------------------- AI / Agent / MCP
+
+    def _ensure_mcp(self) -> t.Any:
+        if self._mcp is None:
+            from .mcp import MCPServer
+
+            self._mcp = MCPServer(
+                name=self.title,
+                version=self.version,
+                instructions=self.description,
+            )
+            self._mcp._app = self
+        return self._mcp
+
+    def mount_mcp(
+        self,
+        mcp_server: t.Any | None = None,
+        path: str = "/mcp",
+        *,
+        middlewares: t.Sequence[t.Any] = (),
+        include_in_schema: bool = False,
+        expose_manifest: bool = True,
+    ) -> t.Any:
+        """Mount an :class:`~slowfw.mcp.MCPServer` onto this app (Streamable HTTP)."""
+        server = mcp_server if mcp_server is not None else self._ensure_mcp()
+        self._mcp = server
+        self._mcp_path = "/" + path.strip("/") if path.strip("/") else "/mcp"
+        server.mount(
+            self,
+            path=self._mcp_path,
+            middlewares=middlewares,
+            include_in_schema=include_in_schema,
+            expose_manifest=expose_manifest,
+        )
+        self._mcp_mounted = True
+        return server
+
+    def tool(self, **kwargs: t.Any) -> Decorator:
+        """Register a typed tool on the application's MCP server."""
+        server = self._ensure_mcp()
+        if not self._mcp_mounted:
+            self.mount_mcp(server, path=self._mcp_path)
+        return server.tool(**kwargs)
+
+    def resource(self, uri: str, **kwargs: t.Any) -> Decorator:
+        """Register an MCP resource or URI template on the application."""
+        server = self._ensure_mcp()
+        if not self._mcp_mounted:
+            self.mount_mcp(server, path=self._mcp_path)
+        return server.resource(uri, **kwargs)
+
+    def prompt(self, **kwargs: t.Any) -> Decorator:
+        """Register an MCP prompt template on the application."""
+        server = self._ensure_mcp()
+        if not self._mcp_mounted:
+            self.mount_mcp(server, path=self._mcp_path)
+        return server.prompt(**kwargs)
+
+    def mount_agent(
+        self,
+        agent: t.Any,
+        path: str | None = None,
+        *,
+        middlewares: t.Sequence[t.Any] = (),
+        tags: t.Sequence[str] = ("agents",),
+    ) -> SlowAPI:
+        """Expose an :class:`~slowfw.ai.Agent` over JSON and SSE streaming endpoints."""
+        base = path.rstrip("/") if path else f"/agents/{agent.name}"
+        if not base.startswith("/"):
+            base = "/" + base
+
+        async def run_agent(req: Request, res: Response) -> Response:
+            payload = await req.json()
+            if not isinstance(payload, dict) or not payload.get("prompt"):
+                from .exceptions import BadRequest
+
+                raise BadRequest("Request body must include a non-empty 'prompt' string.")
+            session_id = payload.get("session_id")
+            container = req.scope.get("container")
+            result = await agent.run(
+                str(payload["prompt"]),
+                session_id=str(session_id) if session_id is not None else None,
+                container=container,
+            )
+            status = 200 if result.status == "completed" else 422
+            return res.status(status).json(result.to_dict())
+
+        async def stream_agent(req: Request) -> t.Any:
+            payload = await req.json()
+            if not isinstance(payload, dict) or not payload.get("prompt"):
+                from .exceptions import BadRequest
+
+                raise BadRequest("Request body must include a non-empty 'prompt' string.")
+            session_id = payload.get("session_id")
+            container = req.scope.get("container")
+            return agent.event_stream_response(
+                str(payload["prompt"]),
+                session_id=str(session_id) if session_id is not None else None,
+                container=container,
+            )
+
+        self.add_route(
+            base,
+            run_agent,
+            ["POST"],
+            name=f"agent:{agent.name}:run",
+            middlewares=middlewares,
+            tags=tuple(tags),
+            summary=f"Run the {agent.name} agent",
+        )
+        self.add_route(
+            f"{base}/stream",
+            stream_agent,
+            ["POST"],
+            name=f"agent:{agent.name}:stream",
+            middlewares=middlewares,
+            tags=tuple(tags),
+            summary=f"Stream events from the {agent.name} agent (SSE)",
+        )
+        return self
+
+    def enable_ai_discovery(self, path: str = "/llms.txt") -> SlowAPI:
+        """Serve a machine-readable ``/llms.txt`` summary of routes and MCP tools."""
+        from .mcp import generate_llms_txt
+
+        def llms_txt(res: Response) -> Response:
+            content = generate_llms_txt(self, mcp=self._mcp, mcp_path=self._mcp_path)
+            return res.text(content)
+
+        self.add_route(
+            path,
+            llms_txt,
+            ["GET"],
+            name="ai:llms_txt",
+            include_in_schema=False,
+        )
+        return self
 
     # ---------------------------------------------------------------- docs
 

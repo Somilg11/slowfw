@@ -12,12 +12,14 @@ from __future__ import annotations
 import ipaddress
 import typing as t
 
+from ..decorators import never_suspends
 from ..request import Request
 from ..response import Response
 
 __all__ = ["ProxyHeadersMiddleware"]
 
 
+@never_suspends
 class ProxyHeadersMiddleware:
     """Rewrite scheme, host and client from forwarded headers."""
 

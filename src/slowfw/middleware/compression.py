@@ -12,6 +12,7 @@ import gzip
 import io
 import typing as t
 
+from ..decorators import never_suspends
 from ..request import Request
 from ..response import Response
 
@@ -29,6 +30,7 @@ INCOMPRESSIBLE = (
 )
 
 
+@never_suspends
 class GZipMiddleware:
     """Gzip eligible responses when the client advertises support."""
 

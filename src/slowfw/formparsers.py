@@ -75,9 +75,8 @@ def parse_multipart(
         raise BadRequest("multipart/form-data body is missing its boundary")
 
     marker = b"--" + boundary.encode("latin-1")
-    # Normalise bare LF to CRLF so lenient clients still parse.
-    body = re.sub(rb"(?<!\r)\n", b"\r\n", body)
-
+    # Normalise bare LF to CRLF only on header/delimiter lines -- never inside
+    # binary file payloads (PNG, PDF, ZIP), which would silently corrupt them.
     segments = body.split(marker)
     if len(segments) < 2:
         raise BadRequest("Malformed multipart body: boundary not found")
@@ -87,10 +86,20 @@ def parse_multipart(
         if segment.startswith(b"--"):  # closing boundary
             break
         segment = segment.lstrip(b"\r\n")
-        head, sep, payload = segment.partition(b"\r\n\r\n")
-        if not sep:
+        # Support both CRLF and bare LF header/body separators.
+        crlf_idx = segment.find(b"\r\n\r\n")
+        lf_idx = segment.find(b"\n\n")
+        if crlf_idx != -1 and (lf_idx == -1 or crlf_idx <= lf_idx):
+            head, payload = segment[:crlf_idx], segment[crlf_idx + 4 :]
+        elif lf_idx != -1:
+            head, payload = segment[:lf_idx], segment[lf_idx + 2 :]
+        else:
             continue
-        payload = payload[:-2] if payload.endswith(b"\r\n") else payload
+        head = re.sub(rb"(?<!\r)\n", b"\r\n", head)
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        elif payload.endswith(b"\n"):
+            payload = payload[:-1]
 
         headers = _split_headers(head)
         _, options = parse_options_header(headers.get("content-disposition"))

@@ -138,6 +138,8 @@ nav:
       - Errors: guide/errors.md
       - Configuration: guide/configuration.md
       - Background, health, deadlines: guide/background-and-health.md
+      - AI, agents, and MCP: guide/ai-and-mcp.md
+      - Working with LLMs: guide/llms.md
       - Testing: guide/testing.md
       - Security: guide/security.md
       - Deployment: guide/deployment.md
@@ -150,6 +152,7 @@ nav:
       - FAQ: faq.md
   - Project:
       - Why it exists: growth.md
+      - Roadmap issues: roadmap-issues.md
       - Changelog: https://github.com/Somilg11/slowfw/blob/master/CHANGELOG.md
       - Contributing: https://github.com/Somilg11/slowfw/blob/master/CONTRIBUTING.md
       - Security policy: https://github.com/Somilg11/slowfw/blob/master/SECURITY.md

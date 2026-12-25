@@ -136,12 +136,18 @@ raise ConfigurationError(
 ```
 src/slowfw/          the framework
 ├── adapters/         the only files that know about WSGI or ASGI
-├── middleware/       built-in middleware
+├── ai/               schemas, LLM providers, tools, agent runtime, memory
+├── mcp/              native MCP JSON-RPC 2.0 server (Streamable HTTP + STDIO)
+├── middleware/       built-in @never_suspends middleware
+├── sse.py            first-class Server-Sent Events
 tests/unit/           no HTTP; fast
 tests/integration/    through TestClient, on both protocols
-docs/                 the guide, internals, reference
-examples/             five runnable applications
+docs/                 the guide (including AI/MCP and LLMs), internals, reference
+examples/             six runnable applications (including ai-agent-mcp)
 benchmarks/           make bench
+scripts/              docs link check, cache busting, GitHub issue bootstrap
+llms.txt              concise index for LLM context windows
+AGENTS.md             contributor guide for AI coding agents
 ```
 
 The dependency rule: `adapters/` imports `app.py`, `app.py` imports everything
@@ -170,6 +176,43 @@ Open a discussion or an issue and cover:
 4. Whether it needs a new dependency.
 
 Points 3 and 4 are not paperwork — they are usually where the design happens.
+
+## Contributing to AI, Agents & MCP
+
+SlowAPI ships zero-dependency primitives for LLMs, agents, SSE, and MCP. See
+[docs/guide/ai-and-mcp.md](docs/guide/ai-and-mcp.md) and
+[docs/guide/llms.md](docs/guide/llms.md) for the design, and
+[AGENTS.md](AGENTS.md) if you are collaborating with an AI coding agent.
+
+A few extra rules apply in `src/slowfw/ai/` and `src/slowfw/mcp/`:
+
+- **No live API calls in tests.** Use `MockLLMProvider` or mock
+  `urllib.request.urlopen`.
+- **Keep STDIO pure.** Inside `MCPServer.run_stdio()`, route all logging to
+  `stderr` so `stdout` only ever carries JSON-RPC 2.0 frames.
+- **Keep middleware `@never_suspends`** when it awaits nothing other than
+  `call_next()`.
+- **Check exported schemas.** Run `slowfw tools main:app --format openai` (and
+  `mcp`, `anthropic`, `gemini`) when changing schema generation.
+
+## Issue Labels
+
+| Label | Meaning |
+| --- | --- |
+| `good first issue` | Small, well-scoped starting task for new contributors |
+| `help wanted` | Open for community PRs |
+| `ai` | LLM providers, tools, structured outputs, agent runtime |
+| `mcp` | Model Context Protocol server, transports, and tooling |
+| `security` | Hardening, guardrails, DNS-rebinding, auth hooks |
+| `observability` | Tracing, metrics, structured logs, evals |
+| `performance` | Benchmarks, fast-path optimizations |
+| `testing` | Coverage, parity, integration tests |
+| `docs` | Guides, examples, LLM/agent docs |
+| `enhancement` | New feature or improvement |
+| `bug` | Defect in existing behaviour |
+
+See [docs/roadmap-issues.md](docs/roadmap-issues.md) for the curated backlog of
+open-source tasks.
 
 ## Releasing (maintainers)
 

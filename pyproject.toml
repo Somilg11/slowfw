@@ -12,6 +12,7 @@ license = "MIT"
 keywords = [
     "web", "framework", "wsgi", "asgi", "api", "rest",
     "dependency-injection", "openapi", "express", "fastapi", "nestjs",
+    "ai", "llm", "agents", "agentic", "mcp", "model-context-protocol", "sse",
 ]
 authors = [{ name = "SlowAPI contributors" }]
 classifiers = [

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import typing as t
 
+from ..decorators import never_suspends
 from ..request import Request
 from ..response import Response
 from ..signing import Signer
@@ -61,6 +62,7 @@ class Session(dict):
         return list(queue)
 
 
+@never_suspends
 class SessionMiddleware:
     """Load the session before the handler and persist it afterwards."""
 
@@ -99,7 +101,11 @@ class SessionMiddleware:
         target = result if isinstance(result, Response) else response
 
         if session.cleared and not session:
-            target.clear_cookie(self.cookie_name, path=str(self.cookie_options["path"]))
+            target.clear_cookie(
+                self.cookie_name,
+                path=str(self.cookie_options["path"]),
+                domain=t.cast("str | None", self.cookie_options["domain"]),
+            )
             return result
         if not session.modified:
             return result

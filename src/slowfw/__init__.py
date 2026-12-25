@@ -33,6 +33,29 @@ See ``docs/`` for the guide and ``docs/growth.md`` for where this is going.
 from __future__ import annotations
 
 from ._version import VERSION, __version__
+from .ai import (
+    Agent,
+    AgentEvent,
+    AgentRunResult,
+    AgentStep,
+    InMemoryStore,
+    LLMChunk,
+    LLMProvider,
+    LLMProviderError,
+    LLMResponse,
+    MemoryStore,
+    Message,
+    MockLLMProvider,
+    OpenAICompatibleProvider,
+    TokenBudget,
+    Tool,
+    ToolAnnotations,
+    ToolCall,
+    ToolRegistry,
+    ToolResult,
+    Usage,
+    tool,
+)
 from .app import SlowAPI
 from .background import BackgroundTasks
 from .config import Settings, from_env, load_dotenv
@@ -72,6 +95,7 @@ from .execution import ExecutionContext
 from .guards import public, roles, use_guards
 from .health import HealthCheck
 from .interceptors import Interceptor, use_interceptors
+from .mcp import MCPPrompt, MCPResource, MCPServer, generate_llms_txt
 from .params import (
     Body,
     Cookie,
@@ -100,11 +124,16 @@ from .response import (
 )
 from .routing import Router
 from .serialization import expose, hidden, serialize, serialize_with
+from .sse import EventSourceResponse, SSEEvent
 from .static import StaticFiles
 
 __all__ = [
     "URL",
     "VERSION",
+    "Agent",
+    "AgentEvent",
+    "AgentRunResult",
+    "AgentStep",
     "BackgroundTasks",
     "BadRequest",
     "Body",
@@ -114,6 +143,7 @@ __all__ = [
     "Ctx",
     "Delete",
     "Depends",
+    "EventSourceResponse",
     "ExecutionContext",
     "File",
     "FileResponse",
@@ -126,13 +156,25 @@ __all__ = [
     "Header",
     "Headers",
     "HealthCheck",
+    "InMemoryStore",
     "Inject",
     "InjectionToken",
     "Interceptor",
     "JSONResponse",
+    "LLMChunk",
+    "LLMProvider",
+    "LLMProviderError",
+    "LLMResponse",
+    "MCPPrompt",
+    "MCPResource",
+    "MCPServer",
+    "MemoryStore",
+    "Message",
     "MethodNotAllowed",
+    "MockLLMProvider",
     "NoContentResponse",
     "NotFound",
+    "OpenAICompatibleProvider",
     "Options",
     "Patch",
     "Path",
@@ -150,21 +192,30 @@ __all__ = [
     "Res",
     "Response",
     "Router",
+    "SSEEvent",
     "Settings",
     "SlowAPI",
     "SlowAPIError",
     "State",
     "StaticFiles",
     "StreamingResponse",
+    "TokenBudget",
     "TooManyRequests",
+    "Tool",
+    "ToolAnnotations",
+    "ToolCall",
+    "ToolRegistry",
+    "ToolResult",
     "Unauthorized",
     "UnsupportedMediaType",
     "UploadFile",
+    "Usage",
     "ValidationError",
     "__version__",
     "controller",
     "expose",
     "from_env",
+    "generate_llms_txt",
     "hidden",
     "http_code",
     "injectable",
@@ -177,6 +228,7 @@ __all__ = [
     "serialize",
     "serialize_with",
     "set_metadata",
+    "tool",
     "use_guards",
     "use_interceptors",
     "use_pipes",

@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import typing as t
 
+from ..decorators import never_suspends
 from ..exceptions import ConfigurationError
 from ..request import Request
 from ..response import Response
@@ -20,6 +21,7 @@ __all__ = ["CORSMiddleware"]
 SAFE_HEADERS = ("Accept", "Accept-Language", "Content-Language", "Content-Type")
 
 
+@never_suspends
 class CORSMiddleware:
     """Answer preflights and decorate responses with CORS headers."""
 

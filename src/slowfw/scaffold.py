@@ -115,9 +115,73 @@ build/
 .ruff_cache/
 """
 
+_MAIN_AI = '''"""__PROJECT__ — an AI-first SlowAPI service with agentic endpoints and MCP."""
+
+from slowfw import Agent, InMemoryStore, MockLLMProvider, SlowAPI
+from slowfw.middleware import CORSMiddleware, SecurityHeadersMiddleware
+
+app = SlowAPI(
+    title="__PROJECT__",
+    version="0.1.0",
+    description="Dual-protocol API, tool-calling agent, and MCP server.",
+)
+app.use(SecurityHeadersMiddleware(), CORSMiddleware(allow_origins=["*"]))
+
+
+@app.get("/health", tags=["ops"])
+def health() -> dict:
+    return {"status": "ok", "version": app.version}
+
+
+@app.tool()
+def get_weather(city: str, unit: str = "celsius") -> dict:
+    """Return the current weather for a city."""
+    return {"city": city, "unit": unit, "temp": 22, "condition": "sunny"}
+
+
+@app.resource("config://app")
+def app_config() -> dict:
+    """Expose non-secret application metadata to MCP clients."""
+    return {"name": app.title, "version": app.version}
+
+
+@app.prompt()
+def summarize(topic: str) -> str:
+    """Generate a concise executive summary prompt."""
+    return f"Summarize the key points about {topic} in 3 bullet points."
+
+
+# Swap MockLLMProvider for OpenAICompatibleProvider(model="gpt-4o-mini") in production.
+assistant = Agent(
+    name="assistant",
+    provider=MockLLMProvider(responses=["Hello! I am ready to help with your tasks."]),
+    instructions="You are a concise, helpful backend assistant.",
+    tools=app._ensure_mcp().tools,
+    memory=InMemoryStore(),
+)
+app.mount_agent(assistant, path="/agents/assistant")
+app.enable_ai_discovery("/llms.txt")
+'''
+
 TEMPLATES: dict[str, dict[str, str]] = {
     "api": {
         "main.py": _MAIN_API,
+        "tests/test_main.py": _TEST,
+        "requirements.txt": _REQUIREMENTS,
+        "Dockerfile": _DOCKERFILE,
+        ".env.example": _ENV,
+        ".gitignore": _GITIGNORE,
+    },
+    "ai": {
+        "main.py": _MAIN_AI,
+        "tests/test_main.py": _TEST,
+        "requirements.txt": _REQUIREMENTS,
+        "Dockerfile": _DOCKERFILE,
+        ".env.example": _ENV,
+        ".gitignore": _GITIGNORE,
+    },
+    "mcp": {
+        "main.py": _MAIN_AI,
         "tests/test_main.py": _TEST,
         "requirements.txt": _REQUIREMENTS,
         "Dockerfile": _DOCKERFILE,

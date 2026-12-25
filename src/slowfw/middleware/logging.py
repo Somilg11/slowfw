@@ -12,6 +12,7 @@ import time
 import typing as t
 import uuid
 
+from ..decorators import never_suspends
 from ..exceptions import HTTPException
 from ..request import Request
 from ..response import Response
@@ -19,6 +20,7 @@ from ..response import Response
 __all__ = ["AccessLogMiddleware", "RequestIDMiddleware"]
 
 
+@never_suspends
 class RequestIDMiddleware:
     """Assign or propagate a request id."""
 
@@ -49,6 +51,7 @@ class RequestIDMiddleware:
         return result
 
 
+@never_suspends
 class AccessLogMiddleware:
     """Emit one structured line per request, after the response is built."""
 
