@@ -83,6 +83,10 @@ class TestFilters:
     def test_filters_take_arguments(self, engine):
         assert engine.render_string("{{ x | default('none') }}", {"x": ""}) == "none"
 
+    def test_join_and_round_filter_arguments(self, engine):
+        assert engine.render_string("{{ xs | join(';') }}", {"xs": [1, 2]}) == "1;2"
+        assert engine.render_string("{{ x | round(2) }}", {"x": 1.234}) == "1.23"
+
     def test_an_unknown_filter_is_an_error(self, engine):
         with pytest.raises(TemplateError, match="Unknown filter"):
             engine.render_string("{{ x | nope }}", {"x": 1})

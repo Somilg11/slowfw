@@ -55,6 +55,18 @@ def escape(value: t.Any) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _default_filter(value: t.Any, fallback: t.Any = "") -> t.Any:
+    return fallback if value in (None, "") else value
+
+
+def _join_filter(value: t.Iterable[t.Any], sep: str = ", ") -> str:
+    return sep.join(str(x) for x in value)
+
+
+def _round_filter(value: t.Any, digits: t.Any = 0) -> float:
+    return round(float(value), int(digits))
+
+
 DEFAULT_FILTERS: dict[str, t.Callable[..., t.Any]] = {
     "safe": Markup,
     "escape": escape,
@@ -64,9 +76,9 @@ DEFAULT_FILTERS: dict[str, t.Callable[..., t.Any]] = {
     "capitalize": lambda v: str(v).capitalize(),
     "trim": lambda v: str(v).strip(),
     "length": len,
-    "default": lambda v, fallback="": fallback if v in (None, "") else v,
-    "join": lambda v, sep=", ": sep.join(str(x) for x in v),
-    "round": lambda v, digits=0: round(float(v), int(digits)),
+    "default": _default_filter,
+    "join": _join_filter,
+    "round": _round_filter,
     "abs": abs,
     "first": lambda v: next(iter(v), ""),
     "last": lambda v: list(v)[-1] if v else "",
