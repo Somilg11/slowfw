@@ -243,9 +243,9 @@ assert result.usage.total_tokens == 43
 
 `slowfw` ships with both:
 
-- [`llms.txt`](../../llms.txt) — concise overview of the framework, invariants,
+- [`llms.txt`](https://github.com/Somilg11/slowfw/blob/master/llms.txt) — concise overview of the framework, invariants,
   modules, and CLI for LLM context windows and crawlers.
-- [`AGENTS.md`](../../AGENTS.md) — rules, architecture map, and verification
+- [`AGENTS.md`](https://github.com/Somilg11/slowfw/blob/master/AGENTS.md) — rules, architecture map, and verification
   commands for AI coding agents working in this repository.
 
 Your own SlowAPI app can serve a live `/llms.txt` generated straight from your

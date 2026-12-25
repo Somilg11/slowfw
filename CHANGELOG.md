@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.
+- Add dependency review and workflow linting; configure AI review with approval only after a completed satisfactory review, and no automated fixes.
+
+### Fixed
+
+- Restore strict documentation builds and current mypy/pytest-asyncio compatibility without lowering test coverage.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added — AI-first, Agentic & MCP framework

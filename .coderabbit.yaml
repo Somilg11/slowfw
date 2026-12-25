@@ -1,0 +1,49 @@
+language: en-US
+reviews:
+  auto_approvals:
+    enabled: true
+    approve_on_skipped_review: false
+    allow_author_approval: false
+  commit_status: true
+  fail_commit_status: true
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+    drafts: false
+  path_instructions:
+    - path: "src/slowfw/**"
+      instructions: |
+        Prioritize correctness, backwards compatibility, input validation, resource cleanup,
+        zero required runtime dependencies, registration-time analysis and WSGI/ASGI parity.
+        Flag regressions in the loop-free synchronous WSGI fast path.
+    - path: "src/slowfw/ai/**"
+      instructions: |
+        Check cancellation, bounded execution, tool approval, token accounting and
+        separation of untrusted model output from trusted application instructions.
+        Never encourage handing real credentials to tests or bypassing approval.
+    - path: "src/slowfw/mcp/**"
+      instructions: |
+        Check session isolation, tool authorization, JSON-RPC errors, origin validation
+        and transport cleanup; expect deterministic tests for both HTTP adapters.
+    - path: ".github/workflows/**"
+      instructions: |
+        Prefer least-privilege permissions, pinned action commits and read-only fork runs.
+        Flag untrusted PR code with privileged tokens, automatic approvals and secret leaks.
+    - path: "tests/**"
+      instructions: |
+        Prefer deterministic fixtures, no live LLM requests, and parity assertions for HTTP.
+  finishing_touches:
+    autofix:
+      enabled: false
+    unit_tests:
+      enabled: false
+issue_enrichment:
+  auto_enrich:
+    enabled: false
+  planning:
+    auto_planning:
+      enabled: false
+knowledge_base:
+  mcp:
+    usage: disabled

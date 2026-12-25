@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
-| < 0.1 | No |
+| 0.2.x | Yes |
+| < 0.2 | No |
 
 Before 1.0, security fixes land on the latest minor version only. After 1.0,
 this table will list a maintained range.
@@ -87,4 +87,8 @@ every commit by installing with no extras and importing the package. This is a
 deliberate security property: the shortest supply chain is no supply chain.
 
 Optional extras are pinned to minimum versions and monitored by Dependabot.
-CodeQL runs on every push and weekly.
+CodeQL runs on Python changes and weekly.
+
+Pull requests use dependency review, GitHub Actions linting and CI annotations.
+Repository-level secret scanning, push protection and private vulnerability reporting
+are enabled. Treat automated review as advice, not as a substitute for maintainer review.
