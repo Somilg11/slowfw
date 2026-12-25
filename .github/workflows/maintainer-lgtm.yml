@@ -1,8 +1,5 @@
 name: Maintainer LGTM
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, closed]
-    branches: [master]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
