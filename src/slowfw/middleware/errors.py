@@ -16,7 +16,9 @@ from __future__ import annotations
 import inspect
 import traceback
 import typing as t
+import weakref
 
+from ..decorators import never_suspends
 from ..exceptions import HTTPException
 from ..request import Request
 from ..response import Response
@@ -32,7 +34,7 @@ _RESPONSE_NAMES = frozenset({"response", "res"})
 _EXCEPTION_NAMES = frozenset({"exception", "exc", "error", "err", "e"})
 
 #: Cache keyed by the handler function, since the answer never changes.
-_ARGUMENT_ORDER: dict[t.Any, tuple[str, ...]] = {}
+_ARGUMENT_ORDER: weakref.WeakKeyDictionary[t.Any, tuple[str, ...]] = weakref.WeakKeyDictionary()
 
 
 def _annotation_name(annotation: t.Any) -> str:
@@ -73,7 +75,10 @@ def _argument_order(handler: t.Any) -> tuple[str, ...]:
     has to be memorised.  Anything unrecognised keeps its position, which is
     what makes the historical order still correct.
     """
-    cached = _ARGUMENT_ORDER.get(handler)
+    try:
+        cached = _ARGUMENT_ORDER.get(handler)
+    except TypeError:
+        cached = None
     if cached is not None:
         return cached
 
@@ -104,7 +109,10 @@ def _argument_order(handler: t.Any) -> tuple[str, ...]:
             roles[index] = remaining.pop(0)
 
     order = tuple(role or "request" for role in roles)
-    _ARGUMENT_ORDER[handler] = order
+    try:
+        _ARGUMENT_ORDER[handler] = order
+    except TypeError:
+        pass
     return order
 
 
@@ -139,6 +147,7 @@ class ExceptionHandlers:
         return len(self._by_type) + len(self._by_status)
 
 
+@never_suspends
 class ErrorMiddleware:
     """Outermost middleware; nothing above it should ever raise."""
 

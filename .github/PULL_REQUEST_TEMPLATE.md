@@ -23,7 +23,8 @@ Closes #
 - [ ] Tests cover the new behaviour, and they run on **both** protocols
 - [ ] Public API changes are documented in `docs/`
 - [ ] `CHANGELOG.md` has an entry under `## [Unreleased]`
-- [ ] No new required runtime dependency (see `docs/contributing.md` if you need one)
+- [ ] No new required runtime dependency (see [CONTRIBUTING.md](../CONTRIBUTING.md) if you need one)
+- [ ] AI/LLM tests are deterministic (`MockLLMProvider` or mocked transport — no live API calls)
 
 ## Dual-protocol confirmation
 

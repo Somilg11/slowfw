@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
+### Added — AI-first, Agentic & MCP framework
+
+- **Server-Sent Events (`slowfw.sse`)**: `SSEEvent`, `EventSourceResponse`
+  (loop-free sync WSGI streaming and async WSGI/ASGI streaming with
+  `X-Accel-Buffering: no`), `format_sse`, and `parse_sse_lines`.
+- **AI Schema & Structured Outputs (`slowfw.ai.schema`)**: registration-time
+  JSON Schema compilation from Python annotations, `Annotated` constraints, and
+  reST/Google docstrings (automatically omitting injected framework/DI
+  parameters), plus `parse_structured_output()` for raw JSON and markdown code
+  fences.
+- **LLM Providers & Budgets (`slowfw.ai.providers`)**: zero-dependency
+  `LLMProvider` protocol, `Message`, `ToolCall`, `Usage`, `LLMResponse`,
+  `LLMChunk`, `TokenBudget`, deterministic `MockLLMProvider`, and stdlib
+  `OpenAICompatibleProvider` with sync, async, and SSE streaming support.
+- **Typed Tool Registry (`slowfw.ai.tools`)**: `@tool`, `Tool`,
+  `ToolAnnotations`, `ToolResult`, and `ToolRegistry` with DI injection,
+  timeouts, self-correcting error payloads, and MCP / OpenAI / Anthropic /
+  Gemini schema export.
+- **Agentic Runtime (`slowfw.ai.agent`)**: `Agent` with `max_steps`,
+  `max_tool_calls`, `max_tokens`, `timeout_seconds`, duplicate-call loop
+  detection, human-in-the-loop `approval_hook`, structured output retries,
+  `MemoryStore` / `InMemoryStore`, `as_tool()` composition, and
+  `astream()` / `event_stream_response()`.
+- **Native MCP Server (`slowfw.mcp`)**: zero-dependency JSON-RPC 2.0 MCP server
+  supporting protocol negotiation (`2025-06-18`, `2025-03-26`, `2024-11-05`),
+  tools, static resources and URI templates, typed prompts, batch requests,
+  notifications, Origin/DNS-rebinding protection, `Mcp-Session-Id` lifecycle,
+  Streamable HTTP (`POST`/`GET`/`DELETE /mcp`) on both WSGI and ASGI, STDIO
+  transport (`run_stdio`), `/.well-known/mcp.json`, and `generate_llms_txt()`.
+- **App, CLI, scaffold, example & LLM/open-source docs**:
+  - `SlowAPI.mount_mcp`, `tool`, `resource`, `prompt`, `mount_agent`, and
+    `enable_ai_discovery`.
+  - CLI commands `slowfw tools` and `slowfw mcp`, plus `--template ai` /
+    `--template mcp`.
+  - New example at `examples/ai-agent-mcp/`.
+  - New guides: `docs/guide/ai-and-mcp.md`, `docs/guide/llms.md`,
+    `docs/roadmap-issues.md`, root `llms.txt`, and `AGENTS.md`.
+  - GitHub issue proposal template (`.github/ISSUE_TEMPLATE/ai_mcp_proposal.yml`)
+    and `scripts/create_github_issues.sh` for bootstrapping labels and roadmap
+    issues.
+
+### Fixed — Production hardening
+
+- Fixed binary corruption in `parse_multipart()` where bare LF bytes inside
+  file payloads were rewritten to CRLF; normalization now applies only to
+  header/delimiter lines.
+- HTML-escaped `title` and `openapi_url` (plus safe JS JSON encoding) in
+  `swagger_html()` and `redoc_html()` to prevent XSS.
+- Added `@never_suspends` to all built-in middleware (`CORSMiddleware`,
+  `SecurityHeadersMiddleware`, `TrustedHostMiddleware`,
+  `RequestIDMiddleware`, `AccessLogMiddleware`, `GZipMiddleware`,
+  `ProxyHeadersMiddleware`, `RateLimitMiddleware`, `SessionMiddleware`,
+  `ErrorMiddleware`) so installing them preserves the loop-free WSGI fast path.
+- Enforced a hard `max_keys` eviction cap in `MemoryRateLimitStore`.
+- Preserved `domain=` when `SessionMiddleware` calls `clear_cookie()`.
+- Sanitized CR/LF and quotes in `Response.attachment()` filenames.
+- Blocked intermediate symlink components in `StaticFiles` when
+  `follow_symlinks=False`.
+- Registered `HealthCheck` readiness endpoint as `async def` when any probe is
+  async (preventing cross-loop calls on ASGI) while staying loop-free for sync
+  probes.
+- Switched `ErrorMiddleware` argument-order cache to `WeakKeyDictionary` and
+  passed `loop` explicitly to route-level middleware chains.
+
+## [0.1.0] - 2026-09-08
+
 ### Changed — BREAKING: the project is now `slowfw` everywhere
 
 `slowapi` on PyPI is a rate-limiting extension for Starlette and FastAPI,

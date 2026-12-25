@@ -12,7 +12,7 @@ Express ergonomics · FastAPI typing · NestJS structure — on WSGI **and** ASG
 [![Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)](pyproject.toml)
 [![Docs](https://img.shields.io/badge/docs-somilg11.github.io%2Fslowfw-ffd400)](https://somilg11.github.io/slowfw/)
 
-**[Documentation](https://somilg11.github.io/slowfw/)** · [Quickstart](docs/quickstart.md) · [Guide](docs/README.md) · [Why it exists](docs/growth.md) · [How it works](docs/internals/dual-protocol.md)
+**[Documentation](https://somilg11.github.io/slowfw/)** · [Quickstart](docs/quickstart.md) · [AI & MCP](docs/guide/ai-and-mcp.md) · [LLMs Guide](docs/guide/llms.md) · [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md)
 
 </div>
 
@@ -239,6 +239,50 @@ leaves the process, and making it leak takes a deliberate act.
 
 ---
 
+## AI-first: LLMs, Agents & MCP
+
+SlowAPI ships zero-dependency, dual-protocol primitives for generative and
+agentic backends — using the exact same type annotations, DTOs, and DI
+container as your HTTP routes:
+
+```python
+from slowfw import Agent, InMemoryStore, MockLLMProvider, SlowAPI, ToolAnnotations
+
+app = SlowAPI(title="Support AI")
+
+@app.tool(annotations=ToolAnnotations(title="Lookup Order", read_only_hint=True))
+def lookup_order(order_id: str) -> dict:
+    """Fetch order status by ID."""
+    return {"order_id": order_id, "status": "shipped"}
+
+@app.resource("orders://{order_id}", mime_type="application/json")
+def order_resource(order_id: str) -> dict:
+    return {"order_id": order_id, "status": "shipped"}
+
+@app.prompt()
+def reply_prompt(order_id: str) -> str:
+    return f"Draft a concise shipping update for order {order_id}."
+
+agent = Agent(
+    name="support",
+    provider=MockLLMProvider(responses=["Order shipped!"]),  # or OpenAICompatibleProvider(...)
+    tools=app._ensure_mcp().tools,
+    memory=InMemoryStore(),
+)
+app.mount_agent(agent, path="/agents/support")   # JSON + SSE streaming endpoints
+app.enable_ai_discovery("/llms.txt")             # live /llms.txt + /.well-known/mcp.json
+```
+
+```bash
+slowfw mcp main:app --transport stdio          # run over STDIO for MCP clients
+slowfw tools main:app --format openai          # export mcp / openai / anthropic / gemini schemas
+slowfw new my-ai-service --template ai         # scaffold an AI + MCP service
+```
+
+Guides: [AI, Agents & MCP](docs/guide/ai-and-mcp.md) · [Working with LLMs](docs/guide/llms.md) · [Example](examples/ai-agent-mcp/README.md) · [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md)
+
+---
+
 ## Install
 
 ```bash
@@ -284,7 +328,10 @@ cd my-service && python -m slowfw run main:app --reload
 | **Config** | Typed settings from the environment, `.env` loader, production guardrails |
 | **Observability** | Structured JSON logs, correlation ids threaded through logs and error bodies |
 | **Testing** | `TestClient` over real WSGI and ASGI adapters, with uploads and a settable peer address |
-| **CLI** | `run`, `check`, `routes`, `openapi`, `secret`, `new` |
+| **CLI** | `run`, `check`, `routes`, `openapi`, `tools`, `mcp`, `secret`, `new` |
+| **AI & Agents** | `OpenAICompatibleProvider`, `MockLLMProvider`, `TokenBudget`, `Agent`, `InMemoryStore`, structured output retries, loop detection, approval hooks |
+| **MCP** | Native JSON-RPC 2.0 server (`Streamable HTTP` + `STDIO`), tools, URI-template resources, typed prompts, `/.well-known/mcp.json`, `/llms.txt` |
+| **SSE** | First-class `EventSourceResponse` & `SSEEvent` across WSGI and ASGI |
 
 ---
 
@@ -374,11 +421,12 @@ your code, and here that is a decision you can defer and revisit.
 
 ## Project status
 
-**0.1.0.** The API is stable enough to build on and young enough to change
+**0.2.0.** The API is stable enough to build on and young enough to change
 before 1.0.
 
-- 214 tests, every dispatch scenario asserted on **both** protocols
-- CI across Python 3.10–3.13 on Linux, macOS and Windows
+- 728 tests, every dispatch scenario asserted on **both** protocols
+- 85.8%+ branch coverage enforced in CI
+- CI across Python 3.10–3.14 on Linux, macOS and Windows
 - A CI job that installs with no extras and proves the zero-dependency claim
 - Every configuration error raises at import, with a message naming the fix
 

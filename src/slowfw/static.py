@@ -62,10 +62,21 @@ class StaticFiles:
                 return None
 
         if os.path.isfile(candidate):
-            if not self.follow_symlinks and os.path.islink(os.path.join(self.directory, cleaned)):
+            if not self.follow_symlinks and self._has_symlink_component(cleaned):
                 return None
             return candidate
         return None
+
+    def _has_symlink_component(self, relative: str) -> bool:
+        """Return True if any path segment below ``self.directory`` is a symlink."""
+        current = self.directory
+        for part in relative.replace("\\", "/").split("/"):
+            if not part or part == ".":
+                continue
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return True
+        return False
 
     def _within_root(self, path: str) -> bool:
         try:

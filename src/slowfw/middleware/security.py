@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typing as t
 
+from ..decorators import never_suspends
 from ..request import Request
 from ..response import Response
 
@@ -15,6 +16,7 @@ DEFAULT_CSP = (
 )
 
 
+@never_suspends
 class SecurityHeadersMiddleware:
     """Set the headers every HTML-serving app should have.
 
@@ -69,6 +71,7 @@ class SecurityHeadersMiddleware:
         return result
 
 
+@never_suspends
 class TrustedHostMiddleware:
     """Reject requests whose ``Host`` header is not in the allow-list.
 

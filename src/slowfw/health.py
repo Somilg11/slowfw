@@ -32,7 +32,7 @@ import time
 import typing as t
 from dataclasses import dataclass, field
 
-from .concurrency import call_maybe_sync, maybe_await
+from .concurrency import call_maybe_sync, is_async_callable, maybe_await
 from .response import Response
 
 if t.TYPE_CHECKING:  # pragma: no cover
@@ -173,14 +173,27 @@ class HealthCheck:
             # Deliberately answers without consulting a single dependency.
             return res.json({"status": "ok"})
 
-        @app.get(self.readiness_path, include_in_schema=False)
-        def readiness(res: Response) -> Response:
-            ready, results = registry.run_sync()
-            body: dict[str, t.Any] = {"status": "ok" if ready else "fail"}
-            if registry.include_details:
-                body["checks"] = results
-            # 503 rather than 500: the load balancer reads it as "not now",
-            # keeps the pod alive and retries.
-            return res.status(200 if ready else 503).no_cache().json(body)
+        has_async = any(is_async_callable(c.probe) for c in self.checks)
+        if has_async:
+
+            @app.get(self.readiness_path, include_in_schema=False)
+            async def readiness_async(res: Response) -> Response:
+                ready, results = await registry.run()
+                body: dict[str, t.Any] = {"status": "ok" if ready else "fail"}
+                if registry.include_details:
+                    body["checks"] = results
+                return res.status(200 if ready else 503).no_cache().json(body)
+
+        else:
+
+            @app.get(self.readiness_path, include_in_schema=False)
+            def readiness(res: Response) -> Response:
+                ready, results = registry.run_sync()
+                body: dict[str, t.Any] = {"status": "ok" if ready else "fail"}
+                if registry.include_details:
+                    body["checks"] = results
+                # 503 rather than 500: the load balancer reads it as "not now",
+                # keeps the pod alive and retries.
+                return res.status(200 if ready else 503).no_cache().json(body)
 
         return self

@@ -1,0 +1,51 @@
+# SlowAPI (`slowfw`)
+
+> One handler, two protocols — zero-dependency, dual-protocol (WSGI + ASGI) Python web framework with native AI, Agentic, SSE, and MCP primitives.
+
+`slowfw` is the distribution, import name, CLI command, and repository name. The application class is `SlowAPI`.
+
+## Core Invariants
+
+1. **Protocol parity**: Every feature behaves identically under WSGI and ASGI.
+2. **Zero required runtime dependencies**: Core uses only the Python standard library (>=3.10).
+3. **Loop-free synchronous fast path**: Sync routes on WSGI never create an event loop; `@never_suspends` preserves this for async-shaped middleware.
+4. **Analyse at registration**: Signatures, route tries, tool JSON schemas, URI templates, and prompt schemas compile once at registration/startup.
+5. **Fail at import/startup**: Configuration errors raise `ConfigurationError` with actionable fixes (`slowfw check main:app`).
+6. **Both response styles are first-class**: Express-style `(req, res)` mutation and FastAPI-style typed return values.
+7. **Additions are opt-in**: Existing applications remain backwards compatible.
+
+## Key Modules
+
+- `slowfw.app.SlowAPI`: Dual-protocol app (`__call__` dispatches WSGI/ASGI by arity), routing, DI, lifecycle, `mount_mcp`, `mount_agent`, `tool`, `resource`, `prompt`, `enable_ai_discovery`.
+- `slowfw.sse`: `SSEEvent`, `EventSourceResponse`, `format_sse`, `parse_sse_lines`.
+- `slowfw.ai.schema`: `schema_from_callable`, `coerce_tool_args`, `parse_structured_output`, `extract_json_block`, `parse_docstring_params`.
+- `slowfw.ai.providers`: `LLMProvider`, `Message`, `ToolCall`, `Usage`, `LLMResponse`, `LLMChunk`, `TokenBudget`, `MockLLMProvider`, `OpenAICompatibleProvider`.
+- `slowfw.ai.tools`: `@tool`, `Tool`, `ToolAnnotations`, `ToolResult`, `ToolRegistry` (exports MCP, OpenAI, Anthropic, Gemini schemas).
+- `slowfw.ai.agent`: `Agent`, `AgentStep`, `AgentEvent`, `AgentRunResult`, `MemoryStore`, `InMemoryStore`.
+- `slowfw.mcp`: `MCPServer`, `MCPResource`, `MCPPrompt`, `SUPPORTED_PROTOCOL_VERSIONS`, `generate_llms_txt`.
+- `slowfw.middleware`: `CORSMiddleware`, `SecurityHeadersMiddleware`, `TrustedHostMiddleware`, `ProxyHeadersMiddleware`, `RateLimitMiddleware`, `GZipMiddleware`, `SessionMiddleware`, `RequestIDMiddleware`, `AccessLogMiddleware`, `TimeoutMiddleware`, `ErrorMiddleware` (all `@never_suspends`).
+- `slowfw.testing`: `TestClient(app, protocol="wsgi" | "asgi")`.
+
+## Documentation
+
+- [README](README.md)
+- [Quickstart](docs/quickstart.md)
+- [AI, Agents & MCP Guide](docs/guide/ai-and-mcp.md)
+- [LLMs Guide](docs/guide/llms.md)
+- [Dual-Protocol Dispatch](docs/internals/dual-protocol.md)
+- [Architecture](docs/internals/architecture.md)
+- [Security](docs/guide/security.md)
+- [Contributing](CONTRIBUTING.md)
+- [Agent Contributor Instructions](AGENTS.md)
+- [AI Agent + MCP Example](examples/ai-agent-mcp/main.py)
+
+## CLI Commands
+
+- `slowfw run main:app --reload` — start dev/prod server
+- `slowfw check main:app` — validate all routes & signatures without serving
+- `slowfw routes main:app --json` — inspect route table
+- `slowfw openapi main:app -o openapi.json` — export OpenAPI 3.1 schema
+- `slowfw tools main:app --format <mcp|openai|anthropic|gemini>` — export AI/MCP tool schemas
+- `slowfw mcp main:app --transport <stdio|http>` — run MCP server over STDIO or Streamable HTTP
+- `slowfw new my-app --template <api|modular|fullstack|ai|mcp>` — scaffold a project
+- `slowfw secret` — generate a cryptographic `SECRET_KEY`

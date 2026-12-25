@@ -131,6 +131,55 @@ def _cmd_new(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tools(args: argparse.Namespace) -> int:
+    """Export all MCP/AI tool schemas registered on an application."""
+    app = _load_app(args.app)
+    mcp = getattr(app, "_mcp", None)
+    if mcp is None:
+        print("[]")
+        return 0
+    fmt = args.format
+    if fmt == "openai":
+        payload = mcp.tools.to_openai_schemas()
+    elif fmt == "anthropic":
+        payload = mcp.tools.to_anthropic_schemas()
+    elif fmt == "gemini":
+        payload = mcp.tools.to_gemini_schemas()
+    else:
+        payload = mcp.tools.to_mcp_schemas()
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Run an application's MCP server over STDIO or Streamable HTTP."""
+    from .mcp import MCPServer
+
+    target = _load_app(args.app)
+    mcp = target if isinstance(target, MCPServer) else getattr(target, "_mcp", None)
+    if mcp is None:
+        raise SystemExit(
+            f"{args.app!r} has no MCP server. Decorate a tool with @app.tool() "
+            "or call app.mount_mcp(MCPServer(...))."
+        )
+    if args.transport == "stdio":
+        mcp.run_stdio()
+        return 0
+    if isinstance(target, MCPServer):
+        from .app import SlowAPI
+
+        host_app = SlowAPI(title=target.name, version=target.version)
+        host_app.mount_mcp(target, path=args.mcp_path)
+    else:
+        host_app = target
+        if not getattr(host_app, "_mcp_mounted", False):
+            host_app.mount_mcp(mcp, path=args.mcp_path)
+    from .server import run
+
+    run(host_app, host=args.host, port=args.port, server=args.server)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slowfw", description=__doc__)
     parser.add_argument("--version", action="version", version=f"slowfw {__version__}")
@@ -169,9 +218,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     new_parser = sub.add_parser("new", help="scaffold a new project")
     new_parser.add_argument("name")
-    new_parser.add_argument("--template", default="api", choices=["api", "modular", "fullstack"])
+    new_parser.add_argument(
+        "--template", default="api", choices=["api", "modular", "fullstack", "ai", "mcp"]
+    )
     new_parser.add_argument("--force", action="store_true")
     new_parser.set_defaults(func=_cmd_new)
+
+    tools_parser = sub.add_parser("tools", help="print registered AI/MCP tool schemas")
+    tools_parser.add_argument("app")
+    tools_parser.add_argument(
+        "--format", default="mcp", choices=["mcp", "openai", "anthropic", "gemini"]
+    )
+    tools_parser.set_defaults(func=_cmd_tools)
+
+    mcp_parser = sub.add_parser("mcp", help="run an MCP server over stdio or HTTP")
+    mcp_parser.add_argument("app")
+    mcp_parser.add_argument("--transport", default="stdio", choices=["stdio", "http"])
+    mcp_parser.add_argument("--mcp-path", default="/mcp")
+    mcp_parser.add_argument("--host", default="127.0.0.1")
+    mcp_parser.add_argument("--port", type=int, default=8000)
+    mcp_parser.add_argument(
+        "--server", default="auto", choices=["auto", "uvicorn", "gunicorn", "wsgiref"]
+    )
+    mcp_parser.set_defaults(func=_cmd_mcp)
 
     return parser
 

@@ -352,9 +352,13 @@ class Response:
     def attachment(self, filename: str | None = None) -> Response:
         """Mark the response as a download."""
         if filename:
-            safe = quote(filename)
+            cleaned = filename.replace("\r", "").replace("\n", "").replace('"', '\\"')
+            # ASCII fallback strips non-latin-1 characters while RFC 5987
+            # filename* preserves the full UTF-8 name.
+            ascii_name = cleaned.encode("ascii", errors="replace").decode("ascii")
+            safe = quote(filename.replace("\r", "").replace("\n", ""), safe="")
             self.headers["content-disposition"] = (
-                f"attachment; filename=\"{filename}\"; filename*=UTF-8''{safe}"
+                f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{safe}"
             )
         else:
             self.headers["content-disposition"] = "attachment"
