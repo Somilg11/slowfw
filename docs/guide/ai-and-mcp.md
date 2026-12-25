@@ -64,13 +64,20 @@ Using `@app.tool()`, `@app.resource(...)`, or `@app.prompt()` automatically
 mounts a Streamable HTTP MCP server at `/mcp` plus discovery metadata at
 `/.well-known/mcp.json`.
 
-The [AI Agent + MCP example](../../examples/ai-agent-mcp/) is a self-contained
-demo with synthetic ticket data. It needs no API key or external service. From
-the repository root, install the development environment once:
+The [AI Agent + MCP example](https://github.com/Somilg11/slowfw/tree/master/examples/ai-agent-mcp)
+is a self-contained demo with synthetic ticket data. It needs no API key or
+external service. From the repository root, install the development
+environment once:
 
 ```bash
 make install
 ```
+
+These shell commands use the Linux/macOS virtual environment path. On Windows,
+run `py -m venv .venv` and
+`.\.venv\Scripts\python.exe -m pip install -e ".[dev,all]"` from the
+repository root, then use
+`..\..\.venv\Scripts\python.exe` instead of `../../.venv/bin/python` below.
 
 Then inspect the tool schema from the example directory:
 
@@ -108,7 +115,9 @@ instructions for your installed version. Replace `/absolute/path/to/slowfw`
 with the full path to your clone. These STDIO settings use `uv` to run the
 project from the example directory; install `uv` if it is not already
 available. If a desktop app cannot find `uv` on its `PATH`, set `command` to
-the full path to the `uv` executable.
+the full path to the `uv` executable. In Windows configuration files, use
+forward slashes in absolute paths (for example,
+`C:/Users/you/slowfw/examples/ai-agent-mcp`).
 
 **Claude Desktop** uses a `mcpServers` entry in its
 [local server configuration](https://modelcontextprotocol.io/docs/develop/connect-local-servers):
@@ -190,12 +199,23 @@ then call it with `ticket_id` set to `T-101`.
 
 For an explicitly configured server, `allowed_origins` restricts browser
 requests to the listed `Origin` values and helps protect against DNS
-rebinding. This example registers a small tool directly on the MCP server:
+rebinding. Browser clients also need CORS middleware to handle preflight
+requests and let browser code read the MCP session header. Configure its
+origin to match the MCP allow-list:
 
 ```python
 from slowfw import MCPServer, SlowAPI
+from slowfw.middleware import CORSMiddleware
 
 app = SlowAPI()
+app.use(
+    CORSMiddleware(
+        allow_origins=["https://app.example.com"],
+        allow_headers=["Mcp-Protocol-Version", "Mcp-Session-Id"],
+        expose_headers=["Mcp-Session-Id"],
+    )
+)
+
 mcp = MCPServer(
     name="inventory",
     version="1.0.0",
