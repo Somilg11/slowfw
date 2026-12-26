@@ -17,6 +17,7 @@ from .ratelimit import MemoryRateLimitStore, RateLimitMiddleware, RateLimitStore
 from .security import SecurityHeadersMiddleware, TrustedHostMiddleware
 from .session import Session, SessionMiddleware
 from .timeout import TimeoutMiddleware
+from .tracing import TracingMiddleware
 
 __all__ = [
     "AccessLogMiddleware",
@@ -37,6 +38,7 @@ __all__ = [
     "SessionMiddleware",
     "SyncExecutor",
     "TimeoutMiddleware",
+    "TracingMiddleware",
     "TrustedHostMiddleware",
     "adapt",
     "build_chain",
