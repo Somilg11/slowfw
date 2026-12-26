@@ -586,3 +586,58 @@ class TestConditionalRequests:
         client = make_client(app)
         assert client.get("/x", headers={"if-modified-since": stamp}).status_code == 304
         assert client.get("/x").status_code == 200
+
+
+class TestBodyDecoding:
+    @pytest.mark.parametrize(
+        ("content_type", "body", "expected"),
+        [
+            ("application/x-www-form-urlencoded", b"name=\xff", 400),
+            ("text/plain", b"name=Alice", 415),
+            ("application/x-www-form-urlencoded; charset=iso-8859-1", b"name=caf\xe9", 200),
+        ],
+    )
+    def test_form_decoding(self, app, client, content_type, body, expected):
+        @app.post("/form")
+        async def read_form(req, res: Response):
+            form = await req.form()
+            return res.json({"name": form["name"]})
+
+        response = client.post("/form", data=body, headers={"content-type": content_type})
+        assert response.status_code == expected
+        if expected == 200:
+            assert response.json() == {"name": "caf\xe9"}
+
+    def test_empty_json_reads_return_none(self, app, client):
+        @app.post("/json")
+        async def read_json(req, res: Response):
+            return res.json([await req.json(), await req.json()])
+
+        response = client.post("/json", data=b"", headers={"content-type": "application/json"})
+        assert response.status_code == 200
+        assert response.json() == [None, None]
+
+    def test_empty_json_populates_cache(self, app, client):
+        @app.post("/json")
+        async def read_json(req, res: Response):
+            # Two None results alone cannot distinguish a cache hit from a second parse.
+            before = req._json
+            await req.json()
+            return res.json({"changed": req._json is not before, "cached": req._json is None})
+
+        response = client.post("/json", data=b"", headers={"content-type": "application/json"})
+        assert response.status_code == 200
+        assert response.json() == {"changed": True, "cached": True}
+
+    def test_repeated_json_reads_reuse_object(self, app, client):
+        body = b'{"items": [1, 2]}'
+
+        @app.post("/json")
+        async def read_json(req, res: Response):
+            first = await req.json()
+            second = await req.json()
+            return res.json({"value": first, "cached": first is second})
+
+        response = client.post("/json", data=body, headers={"content-type": "application/json"})
+        assert response.status_code == 200
+        assert response.json() == {"value": json.loads(body), "cached": True}
