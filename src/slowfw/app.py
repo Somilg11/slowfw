@@ -98,6 +98,7 @@ class SlowAPI:
         self.version = version
         self.description = description
         self.debug = debug
+        self.tracer: t.Any = None
         self.root_path = root_path.rstrip("/")
         self.max_body_size = max_body_size
         self.auto_serialize = auto_serialize
