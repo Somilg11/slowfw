@@ -518,6 +518,9 @@ class OpenAICompatibleProvider:
                         usage=usage,
                     )
 
+        if not saw_finish:
+            yield LLMChunk()
+
     async def astream(
         self,
         messages: t.Sequence[Message],
@@ -905,6 +908,7 @@ class GeminiProvider:
             raise LLMProviderError(f"Gemini streaming API request failed: {exc}") from exc
 
         pending_calls: list[dict[str, t.Any]] = []
+        saw_finish = False
         with resp:
             # Gemini streams newline-delimited JSON (not SSE).  Read line by line.
             for raw_line in resp:
@@ -922,6 +926,11 @@ class GeminiProvider:
                     continue
                 candidates = chunk_data.get("candidates") or []
                 if not candidates:
+                    prompt_feedback = chunk_data.get("promptFeedback")
+                    if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
+                        raise LLMProviderError(
+                            f"Gemini prompt blocked: {prompt_feedback.get('blockReason')}"
+                        )
                     usage_raw = chunk_data.get("usageMetadata")
                     if isinstance(usage_raw, dict):
                         yield LLMChunk(
@@ -950,10 +959,9 @@ class GeminiProvider:
                 finish_reason_raw = candidate.get("finishReason")
                 finish_reason = None
                 if finish_reason_raw:
+                    saw_finish = True
                     fr = str(finish_reason_raw).lower()
-                    finish_reason = (
-                        "length" if fr in ("max_tokens", "max_output_tokens") else "stop"
-                    )
+                    finish_reason = "length" if fr in ("max_tokens", "max_output_tokens") else fr
 
                 usage_raw = chunk_data.get("usageMetadata")
                 usage = None
