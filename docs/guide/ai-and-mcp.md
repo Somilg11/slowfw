@@ -114,3 +114,78 @@ This registers:
 - `POST /agents/support` — runs the agent and returns JSON
 - `POST /agents/support/stream` — streams `AgentEvent` frames over SSE
 - `GET /llms.txt` — markdown summary of HTTP routes and MCP capabilities
+
+## MCP client setup guide
+
+### Claude Desktop
+
+Add to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "slowfw": {
+      "command": "python",
+      "args": ["-m", "slowfw", "mcp", "serve", "main:app"],
+      "env": {}
+    }
+  }
+}
+```
+
+### Cursor
+
+In `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "slowfw": {
+      "command": "python",
+      "args": ["-m", "slowfw", "mcp", "serve", "main:app"]
+    }
+  }
+}
+```
+
+### VS Code (GitHub Copilot)
+
+In `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "slowfw": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "slowfw", "mcp", "serve", "main:app"]
+    }
+  }
+}
+```
+
+### MCP Inspector
+
+Run `npx @modelcontextprotocol/inspector` and connect to your server via STDIO
+or Streamable HTTP endpoint (`http://localhost:8000/mcp`).
+
+### Streamable HTTP
+
+For remote servers, use the Streamable HTTP transport:
+
+```json
+{
+  "mcpServers": {
+    "slowfw": {
+      "url": "http://localhost:8000/mcp"
+    }
+  }
+}
+```
+
+### Troubleshooting
+
+- **stderr logging**: MCP servers log to stderr; stdout is reserved for JSON-RPC.
+- **Allowed origins**: Configure CORS origins when using Streamable HTTP with
+  browser-based clients.
+- **Tool discovery**: Verify with `tools/list` JSON-RPC call after initialization.
