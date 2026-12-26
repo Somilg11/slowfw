@@ -15,6 +15,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import typing as t
 import urllib.error
 import urllib.request
@@ -607,6 +608,8 @@ class GeminiProvider:
         timeout: float = 60.0,
         headers: t.Mapping[str, str] | None = None,
     ) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+            raise ConfigurationError(f"Invalid Gemini model name {model!r}.")
         self.model = model
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
         self.base_url = base_url.rstrip("/")
@@ -922,6 +925,7 @@ class GeminiProvider:
 
         pending_calls: list[dict[str, t.Any]] = []
         saw_finish = False
+        latest_usage = None
         try:
             with resp:
                 # Gemini streams newline-delimited JSON (not SSE).  Read line by line.
@@ -947,11 +951,9 @@ class GeminiProvider:
                             )
                         usage_raw = chunk_data.get("usageMetadata")
                         if isinstance(usage_raw, dict):
-                            yield LLMChunk(
-                                usage=Usage(
-                                    input_tokens=int(usage_raw.get("promptTokenCount", 0)),
-                                    output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
-                                )
+                            latest_usage = Usage(
+                                input_tokens=int(usage_raw.get("promptTokenCount", 0)),
+                                output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
                             )
                         continue
                     candidate = candidates[0]
@@ -982,7 +984,7 @@ class GeminiProvider:
                     usage_raw = chunk_data.get("usageMetadata")
                     usage = None
                     if isinstance(usage_raw, dict):
-                        usage = Usage(
+                        latest_usage = Usage(
                             input_tokens=int(usage_raw.get("promptTokenCount", 0)),
                             output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
                         )
@@ -1009,6 +1011,10 @@ class GeminiProvider:
 
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             raise LLMProviderError(f"Gemini streaming read failed: {exc}") from exc
+
+        if latest_usage is not None:
+            yield LLMChunk(usage=latest_usage)
+
         if not saw_finish:
             # No upstream finish reason arrived: surface missing completion
             # (finish_reason=None) so callers can withhold success.
