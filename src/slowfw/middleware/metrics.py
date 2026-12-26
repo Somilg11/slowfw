@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 import typing as t
 
+from ..exceptions import HTTPException
+from ..response import Response
 from .base import Middleware
 
 
@@ -21,16 +23,30 @@ class PrometheusMetricsMiddleware(Middleware):
 
     def dispatch(self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]) -> t.Any:
         start = time.perf_counter()
+        status = 200
         try:
             result = call_next()
+            target = result if isinstance(result, Response) else response
+            status = getattr(target, "status_code", status)
             return result
+        except HTTPException as exc:
+            status = exc.status_code
+            raise
+        except Exception:
+            status = 500
+            raise
         finally:
             duration = time.perf_counter() - start
-            route = getattr(request, "path", None) or getattr(request, "url", {}).get("path", "unknown")
+            route = getattr(request, "path", None)
+            if route is None:
+                url = getattr(request, "url", None)
+                if isinstance(url, dict):
+                    route = url.get("path", "unknown")
+                else:
+                    route = getattr(url, "path", "unknown") or "unknown"
             method = getattr(request, "method", "UNKNOWN")
-            status = str(getattr(response, "status_code", 200))
             with self._lock:
-                key = (method, route, status)
+                key = (method, route, str(status))
                 self._counts[key] = self._counts.get(key, 0) + 1
                 lat_key = (method, route)
                 self._latencies.setdefault(lat_key, []).append(duration)
