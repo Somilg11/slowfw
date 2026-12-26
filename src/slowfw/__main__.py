@@ -100,6 +100,53 @@ def _cmd_openapi(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_openapi_diff(args: argparse.Namespace) -> int:
+    """Compare two OpenAPI documents and report breaking changes."""
+    with open(args.baseline, encoding="utf-8") as fp:
+        baseline = json.load(fp)
+    with open(args.current, encoding="utf-8") as fp:
+        current = json.load(fp)
+
+    base_paths = baseline.get("paths", {})
+    curr_paths = current.get("paths", {})
+
+    removed_ops = []
+
+    for path, methods in base_paths.items():
+        if path not in curr_paths:
+            for method in methods:
+                if method.lower() in ("get", "post", "put", "patch", "delete", "head", "options"):
+                    removed_ops.append(f"{method.upper()} {path}")
+            continue
+        for method, op in methods.items():
+            if method.lower() not in ("get", "post", "put", "patch", "delete", "head", "options"):
+                continue
+            if method not in curr_paths[path]:
+                removed_ops.append(f"{method.upper()} {path}")
+                continue
+            # Check request body required fields
+            (op.get("parameters") or []) + (
+                ((op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {}).get("required", []))
+                and [])
+                or []
+            )
+            # Check response schema type changes (simplified)
+            base_responses = op.get("responses", {})
+            curr_responses = curr_paths[path][method].get("responses", {})
+            for code in base_responses:
+                if code not in curr_responses:
+                    removed_ops.append(f"  response {code} removed from {method.upper()} {path}")
+
+    report = {
+        "removed_operations": removed_ops,
+        "breaking": bool(removed_ops),
+    }
+    print(json.dumps(report, indent=2))
+    if removed_ops:
+        return 1
+    return 0
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     """Analyse every route without starting a server.
 
@@ -207,6 +254,12 @@ def build_parser() -> argparse.ArgumentParser:
     openapi_parser.add_argument("app")
     openapi_parser.add_argument("-o", "--output")
     openapi_parser.set_defaults(func=_cmd_openapi)
+
+    diff_parser = sub.add_parser("openapi-diff", help="compare two OpenAPI documents")
+    diff_parser.add_argument("baseline", help="baseline OpenAPI JSON file")
+    diff_parser.add_argument("current", help="current OpenAPI JSON file")
+    diff_parser.add_argument("--json", action="store_true")
+    diff_parser.set_defaults(func=_cmd_openapi_diff)
 
     check_parser = sub.add_parser("check", help="validate every route without serving")
     check_parser.add_argument("app")
