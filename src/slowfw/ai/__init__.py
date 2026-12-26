@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .agent import Agent, AgentEvent, AgentRunResult, AgentStep, InMemoryStore, MemoryStore
+from .sqlite_store import SQLiteMemoryStore
 from .providers import (
     LLMChunk,
     LLMProvider,
@@ -39,6 +40,7 @@ __all__ = [
     "LLMResponse",
     "MemoryStore",
     "Message",
+    "SQLiteMemoryStore",
     "MockLLMProvider",
     "OpenAICompatibleProvider",
     "ParamSchema",
