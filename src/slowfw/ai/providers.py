@@ -518,9 +518,6 @@ class OpenAICompatibleProvider:
                         usage=usage,
                     )
 
-        if not saw_finish:
-            yield LLMChunk()
-
     async def astream(
         self,
         messages: t.Sequence[Message],
@@ -990,6 +987,9 @@ class GeminiProvider:
                         finish_reason=finish_reason,
                         usage=usage,
                     )
+
+        if not saw_finish:
+            yield LLMChunk()
 
     async def astream(
         self,
