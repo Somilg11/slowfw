@@ -212,6 +212,9 @@ class MCPServer:
         self._sessions: dict[str, _SessionState] = {}
         self._lock = threading.Lock()
         self._app: SlowAPI | None = None
+        #: Pending server-to-client notifications.
+        self._notifications: list[dict[str, t.Any]] = []
+        self._notification_lock = threading.Lock()
 
     # ------------------------------------------------------------ decorators
 
@@ -239,6 +242,8 @@ class MCPServer:
                 annotations=annotations,
                 container_tokens=tokens,
             )
+            if self._app is not None:
+                self.notify("notifications/tools/list_changed")
             return fn
 
         return decorator
@@ -269,6 +274,8 @@ class MCPServer:
             if any(existing.uri == uri for existing in self.resources):
                 raise ConfigurationError(f"Duplicate MCP resource URI {uri!r}.")
             self.resources.append(res)
+            if self._app is not None:
+                self.notify("notifications/resources/list_changed")
             return fn
 
         return decorator
@@ -287,6 +294,8 @@ class MCPServer:
                 raise ConfigurationError(f"Duplicate MCP prompt name {final_name!r}.")
             doc = description if description is not None else (inspect.getdoc(fn) or "")
             self.prompts[final_name] = MCPPrompt(name=final_name, handler=fn, description=doc)
+            if self._app is not None:
+                self.notify("notifications/prompts/list_changed")
             return fn
 
         return decorator
@@ -296,6 +305,21 @@ class MCPServer:
         tokens = list(container._providers)
         for registered in self.tools:
             registered.recompile(tokens)
+
+    def notify(self, method: str, params: dict[str, t.Any] | None = None) -> None:
+        """Queue a server-to-client notification."""
+        msg: dict[str, t.Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        with self._notification_lock:
+            self._notifications.append(msg)
+
+    def drain_notifications(self) -> list[dict[str, t.Any]]:
+        """Return and clear pending notifications."""
+        with self._notification_lock:
+            out = list(self._notifications)
+            self._notifications.clear()
+            return out
 
     # ------------------------------------------------------------ sessions
 
