@@ -243,6 +243,14 @@ non-browser clients. Avoid `"*"` on a publicly reachable server; this
 allow-list is not authentication. `require_session=True` is a separate
 session check and does not authenticate a user.
 
+For browser clients using the MCP server-sent event stream (`GET /mcp`), verify
+that the returned stream response includes the expected CORS headers,
+including `Access-Control-Allow-Origin` and
+`Access-Control-Expose-Headers: Mcp-Session-Id`. The current middleware does
+not add these headers to a separately returned stream response; that
+middleware limitation needs a separate runtime fix and is not changed by this
+guide.
+
 ### STDIO logging
 
 SlowFW redirects its own logs to `stderr` when running STDIO, keeping
