@@ -1,0 +1,58 @@
+"""Opt-in Prometheus text-format metrics middleware."""
+
+from __future__ import annotations
+
+import time
+import typing as t
+
+from .base import Middleware
+
+
+class PrometheusMetricsMiddleware(Middleware):
+    """Collect request counts and latency; expose via ``/metrics``.
+
+    Zero dependencies: renders Prometheus text format manually.
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[tuple[str, str, str], int] = {}
+        self._latencies: dict[tuple[str, str], list[float]] = {}
+        self._lock = __import__("threading").Lock()
+
+    def dispatch(self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]) -> t.Any:
+        start = time.perf_counter()
+        try:
+            result = call_next()
+            return result
+        finally:
+            duration = time.perf_counter() - start
+            route = getattr(request, "path", None) or getattr(request, "url", {}).get("path", "unknown")
+            method = getattr(request, "method", "UNKNOWN")
+            status = str(getattr(response, "status_code", 200))
+            with self._lock:
+                key = (method, route, status)
+                self._counts[key] = self._counts.get(key, 0) + 1
+                lat_key = (method, route)
+                self._latencies.setdefault(lat_key, []).append(duration)
+
+    def render(self) -> str:
+        lines: list[str] = []
+        lines.append("# HELP http_requests_total Total HTTP requests.")
+        lines.append("# TYPE http_requests_total counter")
+        with self._lock:
+            for (method, route, status), count in sorted(self._counts.items()):
+                lines.append(
+                    f'http_requests_total{{method="{method}",route="{route}",status="{status}"}} {count}'
+                )
+            lines.append("# HELP http_request_duration_seconds Request latency.")
+            lines.append("# TYPE http_request_duration_seconds histogram")
+            for (method, route), durations in sorted(self._latencies.items()):
+                total = sum(durations)
+                cnt = len(durations)
+                lines.append(
+                    f'http_request_duration_seconds_sum{{method="{method}",route="{route}"}} {total:.6f}'
+                )
+                lines.append(
+                    f'http_request_duration_seconds_count{{method="{method}",route="{route}"}} {cnt}'
+                )
+        return "\n".join(lines) + "\n"
