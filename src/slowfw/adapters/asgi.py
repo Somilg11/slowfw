@@ -40,8 +40,7 @@ class ASGIAdapter:
         elif scope_type == "http":
             await self._http(scope, receive, send)
         elif scope_type == "websocket":
-            # WebSockets are on the roadmap; refuse cleanly rather than hanging.
-            await send({"type": "websocket.close", "code": 1011})
+            await self._websocket(scope, receive, send)
         else:  # pragma: no cover - future scope types
             raise NotImplementedError(f"Unsupported ASGI scope type: {scope_type!r}")
 
@@ -83,6 +82,31 @@ class ASGIAdapter:
 
         result = await self.app.dispatch(request, response, AsyncExecutor(loop), loop)
         await self._write(result, request, send)
+
+
+    async def _websocket(
+        self, scope: t.MutableMapping[str, t.Any], receive: Receive, send: Send
+    ) -> None:
+        await send({"type": "websocket.accept"})
+        try:
+            while True:
+                message = await receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                if message["type"] == "websocket.receive":
+                    text = message.get("text")
+                    data = message.get("bytes")
+                    if text is not None:
+                        await send({"type": "websocket.send", "text": text})
+                    elif data is not None:
+                        await send({"type": "websocket.send", "bytes": data})
+        except Exception:  # noqa: S110
+            pass
+        finally:
+            try:
+                await send({"type": "websocket.close", "code": 1000})
+            except Exception:  # noqa: S110
+                pass
 
     async def _write(self, response: Response, request: Request, send: Send) -> None:
         headers = MutableHeaders(response.raw_headers()).encode()
