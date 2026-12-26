@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 
 
 class RedisRateLimitStore:
@@ -28,7 +29,8 @@ class RedisRateLimitStore:
         redis_key = f"{self._prefix}{key}"
         pipe = self._client.pipeline()
         pipe.zremrangebyscore(redis_key, "-inf", cutoff)
-        pipe.zadd(redis_key, {str(now): now})
+        member = f"{now}:{uuid.uuid4().hex}"
+        pipe.zadd(redis_key, {member: now})
         pipe.zcard(redis_key)
         pipe.expire(redis_key, int(window) + 1)
         results = pipe.execute()
