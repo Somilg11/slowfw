@@ -10,6 +10,15 @@ from ..response import Response
 from .base import Middleware
 
 
+def _escape_label_value(value: object) -> str:
+    """Escape a label value for the Prometheus text exposition format."""
+    text = str(value)
+    text = text.replace("\\", "\\\\")
+    text = text.replace("\n", "\\n")
+    text = text.replace('"', '\\"')
+    return text
+
+
 class PrometheusMetricsMiddleware(Middleware):
     """Collect request counts and latency; expose via ``/metrics``.
 
@@ -58,7 +67,7 @@ class PrometheusMetricsMiddleware(Middleware):
         with self._lock:
             for (method, route, status), count in sorted(self._counts.items()):
                 lines.append(
-                    f'http_requests_total{{method="{method}",route="{route}",status="{status}"}} {count}'
+                    f'http_requests_total{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",status="{_escape_label_value(status)}"}} {count}'
                 )
             lines.append("# HELP http_request_duration_seconds Request latency.")
             lines.append("# TYPE http_request_duration_seconds histogram")
@@ -66,9 +75,9 @@ class PrometheusMetricsMiddleware(Middleware):
                 total = sum(durations)
                 cnt = len(durations)
                 lines.append(
-                    f'http_request_duration_seconds_sum{{method="{method}",route="{route}"}} {total:.6f}'
+                    f'http_request_duration_seconds_sum{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}"}} {total:.6f}'
                 )
                 lines.append(
-                    f'http_request_duration_seconds_count{{method="{method}",route="{route}"}} {cnt}'
+                    f'http_request_duration_seconds_count{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}"}} {cnt}'
                 )
         return "\n".join(lines) + "\n"
