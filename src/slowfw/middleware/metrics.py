@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import typing as t
+from collections import deque
 
 from ..exceptions import HTTPException
 from ..response import Response
@@ -27,7 +28,7 @@ class PrometheusMetricsMiddleware(Middleware):
 
     def __init__(self) -> None:
         self._counts: dict[tuple[str, str, str], int] = {}
-        self._latencies: dict[tuple[str, str], list[float]] = {}
+        self._latencies: dict[tuple[str, str], deque[float]] = {}
         self._lock = __import__("threading").Lock()
 
     def dispatch(self, request: t.Any, response: t.Any, call_next: t.Callable[[], t.Any]) -> t.Any:
@@ -58,7 +59,7 @@ class PrometheusMetricsMiddleware(Middleware):
                 key = (method, route, str(status))
                 self._counts[key] = self._counts.get(key, 0) + 1
                 lat_key = (method, route)
-                self._latencies.setdefault(lat_key, []).append(duration)
+                self._latencies.setdefault(lat_key, deque(maxlen=1024)).append(duration)
 
     def render(self) -> str:
         lines: list[str] = []
