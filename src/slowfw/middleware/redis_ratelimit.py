@@ -13,7 +13,9 @@ class RedisRateLimitStore:
     at construction time if it is not installed.
     """
 
-    def __init__(self, url: str = "redis://localhost:6379/0", *, prefix: str = "slowfw:rl:") -> None:
+    def __init__(
+        self, url: str = "redis://localhost:6379/0", *, prefix: str = "slowfw:rl:"
+    ) -> None:
         try:
             import redis as _redis  # type: ignore[import-not-found]
         except ImportError as exc:  # pragma: no cover - optional dep
