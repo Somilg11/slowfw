@@ -240,7 +240,7 @@ def adapt(
 
         try:
             outcome = await run_in_threadpool(target, request, response, call_next_sync)
-        except BaseException:  # propagate cancellation to wrapped work
+        except asyncio.CancelledError:  # propagate cancellation to wrapped work
             future = current_future.get("future")
             if future is not None and not future.done():
                 future.cancel()
