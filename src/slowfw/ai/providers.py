@@ -3,6 +3,7 @@
 Defines clean message/tool/response types plus:
 
 * :class:`MockLLMProvider` -- deterministic scripted provider for tests & evals.
+* :class:`GeminiProvider` -- stdlib ``urllib`` client for the Google Gemini API.
 * :class:`OpenAICompatibleProvider` -- stdlib ``urllib`` client supporting
   OpenAI, Azure OpenAI, vLLM, Ollama, Groq, LiteLLM, and any compatible API,
   including streaming SSE token deltas.
@@ -11,8 +12,10 @@ Defines clean message/tool/response types plus:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
 import typing as t
 import urllib.error
 import urllib.request
@@ -23,6 +26,7 @@ from ..exceptions import ConfigurationError, SlowAPIError
 from ..sse import parse_sse_lines
 
 __all__ = [
+    "GeminiProvider",
     "LLMChunk",
     "LLMProvider",
     "LLMProviderError",
@@ -579,3 +583,461 @@ def _parse_openai_response(data: dict[str, t.Any], *, default_model: str) -> LLM
         model=str(data.get("model") or default_model),
         raw=data,
     )
+
+
+# ---------------------------------------------------------------------------
+# Google Gemini native provider
+# ---------------------------------------------------------------------------
+
+
+class GeminiProvider:
+    """Zero-dependency HTTP client for the Google Gemini ``generateContent`` API.
+
+    Supports completion and streaming, function/tool calls, structured
+    responses (``response_format``) and usage reporting.  All HTTP traffic
+    goes through the stdlib ``urllib`` module so no runtime dependency is
+    added.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "gemini-2.0-flash",
+        api_key: str | None = None,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        timeout: float = 60.0,
+        headers: t.Mapping[str, str] | None = None,
+    ) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+            raise ConfigurationError(f"Invalid Gemini model name {model!r}.")
+        self.model = model
+        self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.extra_headers = dict(headers or {})
+        if not self.api_key:
+            raise ConfigurationError(
+                "GeminiProvider requires an API key. Pass api_key=... or set "
+                "the GEMINI_API_KEY environment variable."
+            )
+
+    # ------------------------------------------------------------------ helpers
+
+    def _gemini_contents(
+        self, messages: t.Sequence[Message]
+    ) -> tuple[list[dict[str, t.Any]], str | None]:
+        """Convert provider-neutral messages to Gemini ``contents`` list.
+
+        Returns ``(contents, system_instruction_text)``.
+        """
+        contents: list[dict[str, t.Any]] = []
+        system_parts: list[str] = []
+
+        for msg in messages:
+            if msg.role == "system":
+                if msg.content:
+                    system_parts.append(msg.content)
+                continue
+
+            if msg.role == "assistant":
+                parts: list[dict[str, t.Any]] = []
+                if msg.content:
+                    parts.append({"text": msg.content})
+                for tc in msg.tool_calls:
+                    parts.append(
+                        {
+                            "functionCall": {
+                                "name": tc.name,
+                                "args": tc.arguments,
+                            }
+                        }
+                    )
+                if not parts:
+                    parts.append({"text": ""})
+                contents.append({"role": "model", "parts": parts})
+                continue
+
+            if msg.role == "tool":
+                # Function result → functionResponse part. Collect consecutive
+                # tool results into a single user turn (parallel calls).
+                response_payload = {"result": msg.content}
+                try:
+                    parsed = json.loads(msg.content)
+                    if isinstance(parsed, dict):
+                        response_payload = parsed
+                except (json.JSONDecodeError, TypeError):
+                    pass
+                fr: dict[str, t.Any] = {
+                    "name": msg.name or "",
+                    "response": response_payload,
+                }
+                if msg.tool_call_id:
+                    fr["id"] = msg.tool_call_id
+                # Append to an existing trailing user turn if it only holds
+                # functionResponse parts (parallel tool results).
+                if (
+                    contents
+                    and contents[-1].get("role") == "user"
+                    and contents[-1].get("parts")
+                    and all(
+                        isinstance(pp, dict) and "functionResponse" in pp
+                        for pp in contents[-1]["parts"]
+                    )
+                ):
+                    contents[-1]["parts"].append({"functionResponse": fr})
+                else:
+                    contents.append(
+                        {
+                            "role": "user",
+                            "parts": [{"functionResponse": fr}],
+                        }
+                    )
+                continue
+
+            # user (default)
+            parts = []
+            if msg.content:
+                parts.append({"text": msg.content})
+            if not parts:
+                parts.append({"text": ""})
+            contents.append({"role": "user", "parts": parts})
+
+        system_instruction = "\n".join(system_parts) if system_parts else None
+        return contents, system_instruction
+
+    def _gemini_tools(self, tools: t.Sequence[dict[str, t.Any]]) -> list[dict[str, t.Any]] | None:
+        """Convert OpenAI-style tool schemas to Gemini ``tools``."""
+        declarations: list[dict[str, t.Any]] = []
+        for tool in tools:
+            # Already in Gemini format?
+            if "functionDeclarations" in tool:
+                declarations.extend(tool["functionDeclarations"])
+                continue
+            # OpenAI format: {"type": "function", "function": {...}}
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if fn is None and isinstance(tool, dict) and "name" in tool:
+                fn = tool
+            if not isinstance(fn, dict):
+                continue
+            decl: dict[str, t.Any] = {
+                "name": fn.get("name", ""),
+                "description": fn.get("description", ""),
+            }
+            params = fn.get("parameters")
+            if params:
+                decl["parameters"] = params
+            declarations.append(decl)
+        if not declarations:
+            return None
+        return [{"functionDeclarations": declarations}]
+
+    def _build_request_body(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        response_format: dict[str, t.Any] | None,
+        stream: bool,
+    ) -> dict[str, t.Any]:
+        contents, system_instruction = self._gemini_contents(messages)
+        payload: dict[str, t.Any] = {"contents": contents}
+        if system_instruction:
+            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+        gemini_tools = self._gemini_tools(tools)
+        if gemini_tools:
+            payload["tools"] = gemini_tools
+
+        gen_config: dict[str, t.Any] = {}
+        if temperature is not None:
+            gen_config["temperature"] = temperature
+        if max_tokens is not None:
+            gen_config["maxOutputTokens"] = max_tokens
+        if response_format is not None:
+            # Map OpenAI response_format to Gemini responseMimeType
+            rf_type = response_format.get("type") if isinstance(response_format, dict) else None
+            if rf_type in ("json_object", "json_schema"):
+                gen_config["responseMimeType"] = "application/json"
+            schema = (
+                response_format.get("json_schema") if isinstance(response_format, dict) else None
+            )
+            if isinstance(schema, dict):
+                js = schema.get("schema")
+                if isinstance(js, dict):
+                    gen_config["responseSchema"] = js
+        if gen_config:
+            payload["generationConfig"] = gen_config
+
+        return payload
+
+    def _endpoint(self, stream: bool) -> str:
+        method = "streamGenerateContent" if stream else "generateContent"
+        return f"{self.base_url}/models/{self.model}:{method}"
+
+    def _request_url(self, stream: bool) -> str:
+        url = self._endpoint(stream)
+        if stream:
+            url += "?alt=sse"
+        return url
+
+    def _parse_response(self, data: dict[str, t.Any]) -> LLMResponse:
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise LLMProviderError("Gemini API returned no candidates")
+        candidate = candidates[0]
+        content_obj = candidate.get("content") or {}
+        parts = content_obj.get("parts") or []
+
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for idx, part in enumerate(parts):
+            if "text" in part:
+                text_parts.append(str(part["text"]))
+            elif "functionCall" in part:
+                fc = part["functionCall"] or {}
+                tool_calls.append(
+                    ToolCall(
+                        id=str(fc.get("id") or f"call_{idx}"),
+                        name=str(fc.get("name", "")),
+                        arguments=_safe_parse_json_dict(fc.get("args", {})),
+                    )
+                )
+
+        finish_reason_raw = candidate.get("finishReason") or "STOP"
+        finish_reason = finish_reason_raw.lower()
+        if finish_reason == "stop":
+            finish_reason = "stop"
+        elif finish_reason in ("max_tokens", "max_output_tokens"):
+            finish_reason = "length"
+
+        usage_raw = data.get("usageMetadata") or {}
+        usage = Usage(
+            input_tokens=int(usage_raw.get("promptTokenCount", 0)),
+            output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
+        )
+
+        return LLMResponse(
+            content="".join(text_parts),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason or "stop",
+            usage=usage,
+            model=str(data.get("modelVersion") or self.model),
+            raw=data,
+        )
+
+    # ------------------------------------------------------------------ sync
+
+    def complete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> LLMResponse:
+        body = self._build_request_body(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            stream=False,
+        )
+        req = urllib.request.Request(  # noqa: S310
+            self._request_url(False),
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-goog-api-key": t.cast(str, self.api_key),
+                **self.extra_headers,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            raise LLMProviderError(f"Gemini API returned {exc.code}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LLMProviderError(f"Gemini API request failed: {exc}") from exc
+
+        return self._parse_response(data)
+
+    async def acomplete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> LLMResponse:
+        return await run_in_threadpool(
+            self.complete,
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+
+    def stream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> t.Iterator[LLMChunk]:
+        body = self._build_request_body(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            stream=True,
+        )
+        url = self._request_url(True)
+        req = urllib.request.Request(  # noqa: S310
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "x-goog-api-key": t.cast(str, self.api_key),
+                **self.extra_headers,
+            },
+            method="POST",
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            raise LLMProviderError(f"Gemini streaming API returned {exc.code}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LLMProviderError(f"Gemini streaming API request failed: {exc}") from exc
+
+        pending_calls: list[dict[str, t.Any]] = []
+        saw_finish = False
+        latest_usage = None
+        try:
+            with resp:
+                # Gemini streams newline-delimited JSON (not SSE).  Read line by line.
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    # Strip SSE-style "data: " prefix if present.
+                    if line.startswith("data:"):
+                        line = line[5:].strip()
+                    if not line or line == "[DONE]":
+                        continue
+                    try:
+                        chunk_data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    candidates = chunk_data.get("candidates") or []
+                    if not candidates:
+                        prompt_feedback = chunk_data.get("promptFeedback")
+                        if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
+                            raise LLMProviderError(
+                                f"Gemini prompt blocked: {prompt_feedback.get('blockReason')}"
+                            )
+                        usage_raw = chunk_data.get("usageMetadata")
+                        if isinstance(usage_raw, dict):
+                            latest_usage = Usage(
+                                input_tokens=int(usage_raw.get("promptTokenCount", 0)),
+                                output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
+                            )
+                        continue
+                    candidate = candidates[0]
+                    content_obj = candidate.get("content") or {}
+                    parts = content_obj.get("parts") or []
+                    delta_text = ""
+                    for part in parts:
+                        if "text" in part:
+                            delta_text += str(part["text"])
+                        elif "functionCall" in part:
+                            fc = part["functionCall"] or {}
+                            pending_calls.append(
+                                {
+                                    "id": str(fc.get("id") or f"call_{len(pending_calls)}"),
+                                    "name": str(fc.get("name", "")),
+                                    "arguments": _safe_parse_json_dict(fc.get("args", {})),
+                                }
+                            )
+                    finish_reason_raw = candidate.get("finishReason")
+                    finish_reason = None
+                    if finish_reason_raw:
+                        saw_finish = True
+                        fr = str(finish_reason_raw).lower()
+                        finish_reason = (
+                            "length" if fr in ("max_tokens", "max_output_tokens") else fr
+                        )
+
+                    usage_raw = chunk_data.get("usageMetadata")
+                    usage = None
+                    if isinstance(usage_raw, dict):
+                        latest_usage = Usage(
+                            input_tokens=int(usage_raw.get("promptTokenCount", 0)),
+                            output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
+                        )
+
+                    emitted_calls: list[ToolCall] = []
+                    if finish_reason and pending_calls:
+                        for entry in pending_calls:
+                            emitted_calls.append(
+                                ToolCall(
+                                    id=entry["id"],
+                                    name=entry["name"],
+                                    arguments=entry["arguments"],
+                                )
+                            )
+                        pending_calls.clear()
+
+                    if delta_text or emitted_calls or finish_reason or usage:
+                        yield LLMChunk(
+                            delta=delta_text,
+                            tool_calls=emitted_calls,
+                            finish_reason=finish_reason,
+                            usage=usage,
+                        )
+
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise LLMProviderError(f"Gemini streaming read failed: {exc}") from exc
+
+        if latest_usage is not None:
+            yield LLMChunk(usage=latest_usage)
+
+        if not saw_finish:
+            # No upstream finish reason arrived: surface missing completion
+            # (finish_reason=None) so callers can withhold success.
+            yield LLMChunk(finish_reason=None)
+
+    async def astream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> t.AsyncIterator[LLMChunk]:
+        from ..concurrency import iterate_in_threadpool
+
+        async for chunk in iterate_in_threadpool(
+            self.stream(
+                messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=response_format,
+            )
+        ):
+            yield chunk
