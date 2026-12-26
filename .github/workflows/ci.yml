@@ -87,6 +87,30 @@ jobs:
           print("zero required runtime dependencies: confirmed")
           EOF
 
+      - name: Zero-dependency installed-wheel AI/MCP smoke test
+        run: |
+          python -m pip install --upgrade build
+          python -m build --wheel
+          python -m venv /tmp/sfw-smoke
+          /tmp/sfw-smoke/bin/pip install dist/*.whl
+          /tmp/sfw-smoke/bin/python - <<'EOF'
+          import slowfw
+          from slowfw.ai.agent import Agent
+          from slowfw.ai.providers import MockLLMProvider
+          from slowfw.mcp.server import MCPServer
+          # Agent with mock provider, no keys/network
+          agent = Agent(name="smoke", provider=MockLLMProvider(responses=["ok"]), instructions="hi")
+          assert agent.run_sync("ping").raw_text == "ok"
+          # MCP server importable
+          mcp = MCPServer(name="smoke-mcp")
+          assert mcp is not None
+          # Zero runtime deps
+          from importlib.metadata import requires
+          required = [r for r in (requires("slowfw") or []) if "extra ==" not in r]
+          assert not required, f"unconditional runtime dependencies: {required}"
+          print("AI/MCP wheel smoke test passed")
+          EOF
+
       - run: pip install -e ".[dev,all]"
       - run: ruff check --output-format github src tests examples benchmarks scripts
       - run: ruff format --check src tests
