@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from .agent import Agent, AgentEvent, AgentRunResult, AgentStep, InMemoryStore, MemoryStore
 from .providers import (
+    GeminiProvider,
     LLMChunk,
     LLMProvider,
-    GeminiProvider,
     LLMProviderError,
     LLMResponse,
     Message,

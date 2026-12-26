@@ -150,6 +150,7 @@ __all__ = [
     "FileResponse",
     "Forbidden",
     "Form",
+    "GeminiProvider",
     "Get",
     "HTMLResponse",
     "HTTPException",

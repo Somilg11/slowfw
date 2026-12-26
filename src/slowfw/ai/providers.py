@@ -676,7 +676,10 @@ class GeminiProvider:
                     contents
                     and contents[-1].get("role") == "user"
                     and contents[-1].get("parts")
-                    and all(isinstance(pp, dict) and "functionResponse" in pp for pp in contents[-1]["parts"])
+                    and all(
+                        isinstance(pp, dict) and "functionResponse" in pp
+                        for pp in contents[-1]["parts"]
+                    )
                 ):
                     contents[-1]["parts"].append({"functionResponse": fr})
                 else:
@@ -846,7 +849,7 @@ class GeminiProvider:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "x-goog-api-key": self.api_key,
+                "x-goog-api-key": t.cast(str, self.api_key),
                 **self.extra_headers,
             },
             method="POST",
@@ -904,7 +907,7 @@ class GeminiProvider:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
-                "x-goog-api-key": self.api_key,
+                "x-goog-api-key": t.cast(str, self.api_key),
                 **self.extra_headers,
             },
             method="POST",
@@ -972,7 +975,9 @@ class GeminiProvider:
                     if finish_reason_raw:
                         saw_finish = True
                         fr = str(finish_reason_raw).lower()
-                        finish_reason = "length" if fr in ("max_tokens", "max_output_tokens") else fr
+                        finish_reason = (
+                            "length" if fr in ("max_tokens", "max_output_tokens") else fr
+                        )
 
                     usage_raw = chunk_data.get("usageMetadata")
                     usage = None
