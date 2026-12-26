@@ -291,6 +291,132 @@ class TestAISchemaAndTools:
         assert "".join(c.delta for c in chunks) == "Hello"
         assert chunks[-1].tool_calls[0].arguments == {"k": 1}
 
+    def test_openai_streaming_fixture_interleaved_tool_calls(self) -> None:
+        """Cover interleaved tool-call fragments, usage-only events, empty choices, DONE."""
+        provider = OpenAICompatibleProvider(
+            model="test-model", api_key="sk-test", base_url="http://localhost:11434/v1"
+        )
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._buf = io.BytesIO(body)
+
+            def read(self) -> bytes:
+                return self._buf.read()
+
+            def __iter__(self):
+                return iter(self._buf)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        # Interleaved fragments across two tool calls + usage-only event + empty choices + DONE
+        # Build payload via json to avoid escaping issues
+        import json as _j
+        _events = [
+            {"choices": [{"delta": {"content": "Hel"}}]},
+            {"choices": [{"delta": {"content": "lo"}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "fn", "arguments": "{\"k\":"}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "gn", "arguments": "{\"v\":"}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": "2}"}}]}}]},
+            {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 3}},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+        sse_payload = b""
+        for _ev in _events:
+            sse_payload += ("data: " + _j.dumps(_ev) + "\n\n").encode()
+        sse_payload += b"data: [DONE]\n\n"
+        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+            chunks = list(provider.stream([Message(role="user", content="hi")]))
+        # Content deltas
+        assert "".join(c.delta for c in chunks) == "Hello"
+        # Tool calls assembled
+        final = chunks[-2] if chunks[-1].finish_reason is None else chunks[-1]
+        # Find chunk with tool_calls
+        tool_chunk = [c for c in chunks if c.tool_calls]
+        assert len(tool_chunk) == 1
+        assert len(tool_chunk[0].tool_calls) == 2
+        assert tool_chunk[0].tool_calls[0].name == "fn"
+        assert tool_chunk[0].tool_calls[0].arguments == {"k": 1}
+        assert tool_chunk[0].tool_calls[1].name == "gn"
+        assert tool_chunk[0].tool_calls[1].arguments == {"v": 2}
+        # Usage emitted
+        usage_chunks = [c for c in chunks if c.usage is not None]
+        assert len(usage_chunks) >= 1
+        # DONE terminated (no extra chunks after)
+        assert chunks[-1].finish_reason == "tool_calls" or chunks[-1].usage is not None
+
+    def test_openai_streaming_fixture_usage_only_and_empty(self) -> None:
+        """Cover usage-only events and empty choices without crash."""
+        provider = OpenAICompatibleProvider(
+            model="test-model", api_key="sk-test", base_url="http://localhost:11434/v1"
+        )
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._buf = io.BytesIO(body)
+
+            def read(self) -> bytes:
+                return self._buf.read()
+
+            def __iter__(self):
+                return iter(self._buf)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        sse_payload = (
+            b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
+            b'data: {"choices":[]}\n\n'
+            b'data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\n'
+            b'data: [DONE]\n\n'
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+            chunks = list(provider.stream([Message(role="user", content="hi")]))
+        assert "".join(c.delta for c in chunks) == "Hi"
+        usage_chunks = [c for c in chunks if c.usage is not None]
+        assert len(usage_chunks) == 1
+        assert usage_chunks[0].usage.total_tokens == 3
+
+    def test_openai_streaming_fixture_done_terminates(self) -> None:
+        """Ensure [DONE] terminates the stream and no real requests are made."""
+        provider = OpenAICompatibleProvider(
+            model="test-model", api_key="sk-test", base_url="http://localhost:11434/v1"
+        )
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._buf = io.BytesIO(body)
+
+            def read(self) -> bytes:
+                return self._buf.read()
+
+            def __iter__(self):
+                return iter(self._buf)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        sse_payload = (
+            b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
+            b'data: [DONE]\n\n'
+            b'data: {"choices":[{"delta":{"content":"B"}}]}\n\n'
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeResp(sse_payload)):
+            chunks = list(provider.stream([Message(role="user", content="hi")]))
+        assert "".join(c.delta for c in chunks) == "A"
+
+
     def test_mock_provider_streaming_and_exhaustion(self) -> None:
         mock = MockLLMProvider(responses=["one two"])
         chunks = list(mock.stream([Message(role="user", content="hi")]))
