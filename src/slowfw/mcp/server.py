@@ -610,7 +610,10 @@ class MCPServer:
                 )
             if mcp.auth_token is not None:
                 auth = req.get("authorization") or ""
-                if auth != f"Bearer {mcp.auth_token}":
+                parts = auth.split(None, 1)
+                scheme = parts[0].lower() if parts else ""
+                token = parts[1].strip() if len(parts) == 2 else ""
+                if scheme != "bearer" or token != mcp.auth_token:
                     return res.status(401).json(
                         _jsonrpc_error(None, INVALID_REQUEST, "Unauthorized")
                     )
@@ -659,7 +662,10 @@ class MCPServer:
                 return res.status(403).text("Origin not allowed")
             if mcp.auth_token is not None:
                 auth = req.get("authorization") or ""
-                if auth != f"Bearer {mcp.auth_token}":
+                parts = auth.split(None, 1)
+                scheme = parts[0].lower() if parts else ""
+                token = parts[1].strip() if len(parts) == 2 else ""
+                if scheme != "bearer" or token != mcp.auth_token:
                     return res.status(401).text("Unauthorized")
             headers = {"mcp-session-id": req.get("mcp-session-id") or ""}
             if not headers["mcp-session-id"]:
