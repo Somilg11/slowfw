@@ -198,6 +198,7 @@ class MCPServer:
         allowed_origins: t.Sequence[str] | None = None,
         require_session: bool = False,
         session_ttl: float = 3600.0,
+        auth_token: str | None = None,
     ) -> None:
         self.name = name
         self.version = version
@@ -209,6 +210,7 @@ class MCPServer:
         self.allowed_origins = set(allowed_origins) if allowed_origins is not None else None
         self.require_session = require_session
         self.session_ttl = session_ttl
+        self.auth_token = auth_token
         self._sessions: dict[str, _SessionState] = {}
         self._lock = threading.Lock()
         self._app: SlowAPI | None = None
@@ -606,6 +608,12 @@ class MCPServer:
                 return res.status(403).json(
                     _jsonrpc_error(None, INVALID_REQUEST, "Origin not allowed")
                 )
+            if mcp.auth_token is not None:
+                auth = req.get("authorization") or ""
+                if auth != f"Bearer {mcp.auth_token}":
+                    return res.status(401).json(
+                        _jsonrpc_error(None, INVALID_REQUEST, "Unauthorized")
+                    )
             try:
                 raw_body = await req.body()
                 payload = json.loads(raw_body.decode(req.charset or "utf-8"))
@@ -649,6 +657,10 @@ class MCPServer:
         async def mcp_get(req: Request, res: Response) -> Response:
             if not mcp._origin_ok(req):
                 return res.status(403).text("Origin not allowed")
+            if mcp.auth_token is not None:
+                auth = req.get("authorization") or ""
+                if auth != f"Bearer {mcp.auth_token}":
+                    return res.status(401).text("Unauthorized")
             headers = {"mcp-session-id": req.get("mcp-session-id") or ""}
             if not headers["mcp-session-id"]:
                 headers.clear()
