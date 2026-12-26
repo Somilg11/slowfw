@@ -77,17 +77,17 @@ class CORSMiddleware:
             return await call_next()
 
         allowed_origin = "*" if self.allow_all_origins and not self.allow_credentials else origin
-        response.set("Access-Control-Allow-Origin", allowed_origin)
-        if self.allow_credentials:
-            response.set("Access-Control-Allow-Credentials", "true")
-        if self.expose_headers:
-            response.set("Access-Control-Expose-Headers", ", ".join(self.expose_headers))
+        self._apply_headers(response, allowed_origin)
 
         is_preflight = (
             request.method == "OPTIONS" and request.get("access-control-request-method") is not None
         )
         if not is_preflight:
-            return await call_next()
+            result = await call_next()
+            if isinstance(result, Response) and result is not response:
+                result.vary("Origin")
+                self._apply_headers(result, allowed_origin)
+            return result
 
         requested_method = (request.get("access-control-request-method") or "").upper()
         requested_headers = [
@@ -115,3 +115,10 @@ class CORSMiddleware:
         response.set("Access-Control-Max-Age", str(self.max_age))
         response.status(204).end()
         return response
+
+    def _apply_headers(self, response: Response, allowed_origin: str) -> None:
+        response.set("Access-Control-Allow-Origin", allowed_origin)
+        if self.allow_credentials:
+            response.set("Access-Control-Allow-Credentials", "true")
+        if self.expose_headers:
+            response.set("Access-Control-Expose-Headers", ", ".join(self.expose_headers))

@@ -105,6 +105,12 @@ To run the example over HTTP, start this command from
   --transport http --host 127.0.0.1 --port 8000
 ```
 
+In PowerShell, use the same executable path on one line:
+
+```powershell
+..\..\.venv\Scripts\python.exe -m slowfw mcp main:app --transport http --host 127.0.0.1 --port 8000
+```
+
 The MCP endpoint is `http://127.0.0.1:8000/mcp`. The server also exposes
 `http://127.0.0.1:8000/.well-known/mcp.json` as discovery metadata.
 

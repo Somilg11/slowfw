@@ -114,6 +114,29 @@ class TestMiddlewareContract:
 
 
 class TestCORS:
+    def test_cors_headers_are_applied_to_a_returned_stream_response(self, app, make_client):
+        from slowfw import EventSourceResponse, SSEEvent
+
+        app.use(
+            CORSMiddleware(
+                allow_origins=["https://app.example"],
+                expose_headers=["Mcp-Session-Id"],
+            )
+        )
+
+        @app.get("/stream")
+        def stream():
+            return EventSourceResponse([SSEEvent(event="message", data="ok")])
+
+        response = make_client(app).get(
+            "/stream",
+            headers={"origin": "https://app.example"},
+        )
+
+        assert response.headers["access-control-allow-origin"] == "https://app.example"
+        assert response.headers["access-control-expose-headers"] == "Mcp-Session-Id"
+        assert "origin" in response.headers["vary"]
+
     def test_preflight_is_answered_without_reaching_the_handler(self, app, make_client):
         app.use(CORSMiddleware(allow_origins=["https://app.example"]))
 
