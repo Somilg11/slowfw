@@ -65,6 +65,7 @@ class _Prepared:
     fully_sync: bool
     serialize_options: dict[str, t.Any]
     status_code: int
+    response_model: t.Any = None
 
 
 class SlowAPI:
@@ -498,6 +499,7 @@ class SlowAPI:
             fully_sync=fully_sync,
             serialize_options=serialization_options(route.handler, controller),
             status_code=route.status_code or (201 if route.method == "POST" else 200),
+            response_model=route.response_model,
         )
         self._prepared[id(route)] = plan
         return plan
@@ -609,6 +611,14 @@ class SlowAPI:
             return response
 
         payload = serialize(result, **plan.serialize_options) if self.auto_serialize else result
+        if self.debug and getattr(plan, "response_model", None) is not None:
+            rm = plan.response_model
+            if isinstance(rm, type) and not isinstance(result, rm):
+                self.logger.warning(
+                    "response does not match response_model %s: got %s",
+                    rm.__name__,
+                    type(result).__name__,
+                )
         if isinstance(payload, (bytes, str)) and not plan.serialize_options:
             response.send(payload)
         else:
