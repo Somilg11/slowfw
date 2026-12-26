@@ -24,6 +24,7 @@ from .schema import (
     parse_structured_output,
     schema_from_callable,
 )
+from .sqlite_store import SQLiteMemoryStore
 from .tools import Tool, ToolAnnotations, ToolRegistry, ToolResult, tool
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "MockLLMProvider",
     "OpenAICompatibleProvider",
     "ParamSchema",
+    "SQLiteMemoryStore",
     "TokenBudget",
     "Tool",
     "ToolAnnotations",
