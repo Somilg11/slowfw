@@ -989,7 +989,9 @@ class GeminiProvider:
                     )
 
         if not saw_finish:
-            yield LLMChunk()
+            # No upstream finish reason arrived: surface missing completion
+            # (finish_reason=None) so callers can withhold success.
+            yield LLMChunk(finish_reason=None)
 
     async def astream(
         self,
