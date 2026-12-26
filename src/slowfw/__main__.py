@@ -87,6 +87,18 @@ def _cmd_routes(args: argparse.Namespace) -> int:
     print(f"\n{len(routes)} route(s)")
     return 0
 
+def _cmd_graph(args: argparse.Namespace) -> int:
+    """Print a Mermaid flowchart of the route table."""
+    app = _load_app(args.app)
+    print("graph TD")
+    for route in app.routes():
+        node_id = route.path.replace("/", "_").replace("{", "").replace("}", "") or "root"
+        if not node_id.startswith("_"):
+            node_id = "_" + node_id
+        label = f"{route.method} {route.path}"
+        print(f'    {node_id}["{label}"]')
+    return 0
+
 
 def _cmd_openapi(args: argparse.Namespace) -> int:
     app = _load_app(args.app)
@@ -202,6 +214,10 @@ def build_parser() -> argparse.ArgumentParser:
     routes_parser.add_argument("app")
     routes_parser.add_argument("--json", action="store_true")
     routes_parser.set_defaults(func=_cmd_routes)
+
+    graph_parser = sub.add_parser("graph", help="print a Mermaid graph of routes")
+    graph_parser.add_argument("app")
+    graph_parser.set_defaults(func=_cmd_graph)
 
     openapi_parser = sub.add_parser("openapi", help="print the OpenAPI document")
     openapi_parser.add_argument("app")
