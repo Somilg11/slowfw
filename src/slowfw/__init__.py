@@ -38,6 +38,7 @@ from .ai import (
     AgentEvent,
     AgentRunResult,
     AgentStep,
+    GeminiProvider,
     InMemoryStore,
     LLMChunk,
     LLMProvider,

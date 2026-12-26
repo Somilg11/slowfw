@@ -12,6 +12,7 @@ Defines clean message/tool/response types plus:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import typing as t
@@ -654,7 +655,8 @@ class GeminiProvider:
                 continue
 
             if msg.role == "tool":
-                # Function result → user turn with functionResponse part.
+                # Function result → functionResponse part. Collect consecutive
+                # tool results into a single user turn (parallel calls).
                 response_payload = {"result": msg.content}
                 try:
                     parsed = json.loads(msg.content)
@@ -668,12 +670,22 @@ class GeminiProvider:
                 }
                 if msg.tool_call_id:
                     fr["id"] = msg.tool_call_id
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [{"functionResponse": fr}],
-                    }
-                )
+                # Append to an existing trailing user turn if it only holds
+                # functionResponse parts (parallel tool results).
+                if (
+                    contents
+                    and contents[-1].get("role") == "user"
+                    and contents[-1].get("parts")
+                    and all(isinstance(pp, dict) and "functionResponse" in pp for pp in contents[-1]["parts"])
+                ):
+                    contents[-1]["parts"].append({"functionResponse": fr})
+                else:
+                    contents.append(
+                        {
+                            "role": "user",
+                            "parts": [{"functionResponse": fr}],
+                        }
+                    )
                 continue
 
             # user (default)
@@ -762,7 +774,6 @@ class GeminiProvider:
         url = self._endpoint(stream)
         if stream:
             url += "?alt=sse"
-        url += f"{'&' if '?' in url else '?'}key={self.api_key}"
         return url
 
     def _parse_response(self, data: dict[str, t.Any]) -> LLMResponse:
@@ -835,6 +846,7 @@ class GeminiProvider:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                "x-goog-api-key": self.api_key,
                 **self.extra_headers,
             },
             method="POST",
@@ -892,6 +904,7 @@ class GeminiProvider:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
+                "x-goog-api-key": self.api_key,
                 **self.extra_headers,
             },
             method="POST",
@@ -906,88 +919,91 @@ class GeminiProvider:
 
         pending_calls: list[dict[str, t.Any]] = []
         saw_finish = False
-        with resp:
-            # Gemini streams newline-delimited JSON (not SSE).  Read line by line.
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                # Strip SSE-style "data: " prefix if present.
-                if line.startswith("data:"):
-                    line = line[5:].strip()
-                if not line or line == "[DONE]":
-                    continue
-                try:
-                    chunk_data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                candidates = chunk_data.get("candidates") or []
-                if not candidates:
-                    prompt_feedback = chunk_data.get("promptFeedback")
-                    if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
-                        raise LLMProviderError(
-                            f"Gemini prompt blocked: {prompt_feedback.get('blockReason')}"
-                        )
+        try:
+            with resp:
+                # Gemini streams newline-delimited JSON (not SSE).  Read line by line.
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    # Strip SSE-style "data: " prefix if present.
+                    if line.startswith("data:"):
+                        line = line[5:].strip()
+                    if not line or line == "[DONE]":
+                        continue
+                    try:
+                        chunk_data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    candidates = chunk_data.get("candidates") or []
+                    if not candidates:
+                        prompt_feedback = chunk_data.get("promptFeedback")
+                        if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
+                            raise LLMProviderError(
+                                f"Gemini prompt blocked: {prompt_feedback.get('blockReason')}"
+                            )
+                        usage_raw = chunk_data.get("usageMetadata")
+                        if isinstance(usage_raw, dict):
+                            yield LLMChunk(
+                                usage=Usage(
+                                    input_tokens=int(usage_raw.get("promptTokenCount", 0)),
+                                    output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
+                                )
+                            )
+                        continue
+                    candidate = candidates[0]
+                    content_obj = candidate.get("content") or {}
+                    parts = content_obj.get("parts") or []
+                    delta_text = ""
+                    for part in parts:
+                        if "text" in part:
+                            delta_text += str(part["text"])
+                        elif "functionCall" in part:
+                            fc = part["functionCall"] or {}
+                            pending_calls.append(
+                                {
+                                    "id": str(fc.get("id") or f"call_{len(pending_calls)}"),
+                                    "name": str(fc.get("name", "")),
+                                    "arguments": _safe_parse_json_dict(fc.get("args", {})),
+                                }
+                            )
+                    finish_reason_raw = candidate.get("finishReason")
+                    finish_reason = None
+                    if finish_reason_raw:
+                        saw_finish = True
+                        fr = str(finish_reason_raw).lower()
+                        finish_reason = "length" if fr in ("max_tokens", "max_output_tokens") else fr
+
                     usage_raw = chunk_data.get("usageMetadata")
+                    usage = None
                     if isinstance(usage_raw, dict):
+                        usage = Usage(
+                            input_tokens=int(usage_raw.get("promptTokenCount", 0)),
+                            output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
+                        )
+
+                    emitted_calls: list[ToolCall] = []
+                    if finish_reason and pending_calls:
+                        for entry in pending_calls:
+                            emitted_calls.append(
+                                ToolCall(
+                                    id=entry["id"],
+                                    name=entry["name"],
+                                    arguments=entry["arguments"],
+                                )
+                            )
+                        pending_calls.clear()
+
+                    if delta_text or emitted_calls or finish_reason or usage:
                         yield LLMChunk(
-                            usage=Usage(
-                                input_tokens=int(usage_raw.get("promptTokenCount", 0)),
-                                output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
-                            )
+                            delta=delta_text,
+                            tool_calls=emitted_calls,
+                            finish_reason=finish_reason,
+                            usage=usage,
                         )
-                    continue
-                candidate = candidates[0]
-                content_obj = candidate.get("content") or {}
-                parts = content_obj.get("parts") or []
-                delta_text = ""
-                for part in parts:
-                    if "text" in part:
-                        delta_text += str(part["text"])
-                    elif "functionCall" in part:
-                        fc = part["functionCall"] or {}
-                        pending_calls.append(
-                            {
-                                "id": str(fc.get("id") or f"call_{len(pending_calls)}"),
-                                "name": str(fc.get("name", "")),
-                                "arguments": _safe_parse_json_dict(fc.get("args", {})),
-                            }
-                        )
-                finish_reason_raw = candidate.get("finishReason")
-                finish_reason = None
-                if finish_reason_raw:
-                    saw_finish = True
-                    fr = str(finish_reason_raw).lower()
-                    finish_reason = "length" if fr in ("max_tokens", "max_output_tokens") else fr
 
-                usage_raw = chunk_data.get("usageMetadata")
-                usage = None
-                if isinstance(usage_raw, dict):
-                    usage = Usage(
-                        input_tokens=int(usage_raw.get("promptTokenCount", 0)),
-                        output_tokens=int(usage_raw.get("candidatesTokenCount", 0)),
-                    )
-
-                emitted_calls: list[ToolCall] = []
-                if finish_reason and pending_calls:
-                    for entry in pending_calls:
-                        emitted_calls.append(
-                            ToolCall(
-                                id=entry["id"],
-                                name=entry["name"],
-                                arguments=entry["arguments"],
-                            )
-                        )
-                    pending_calls.clear()
-
-                if delta_text or emitted_calls or finish_reason or usage:
-                    yield LLMChunk(
-                        delta=delta_text,
-                        tool_calls=emitted_calls,
-                        finish_reason=finish_reason,
-                        usage=usage,
-                    )
-
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise LLMProviderError(f"Gemini streaming read failed: {exc}") from exc
         if not saw_finish:
             # No upstream finish reason arrived: surface missing completion
             # (finish_reason=None) so callers can withhold success.
