@@ -69,11 +69,20 @@ class PrometheusMetricsMiddleware(Middleware):
                 lines.append(
                     f'http_requests_total{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",status="{_escape_label_value(status)}"}} {count}'
                 )
+            _BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
             lines.append("# HELP http_request_duration_seconds Request latency.")
             lines.append("# TYPE http_request_duration_seconds histogram")
             for (method, route), durations in sorted(self._latencies.items()):
                 total = sum(durations)
                 cnt = len(durations)
+                for b in _BUCKETS:
+                    bc = sum(1 for d in durations if d <= b)
+                    lines.append(
+                        f'http_request_duration_seconds_bucket{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",le="{b}"}} {bc}'
+                    )
+                lines.append(
+                    f'http_request_duration_seconds_bucket{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}",le="+Inf"}} {cnt}'
+                )
                 lines.append(
                     f'http_request_duration_seconds_sum{{method="{_escape_label_value(method)}",route="{_escape_label_value(route)}"}} {total:.6f}'
                 )
