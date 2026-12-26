@@ -12,6 +12,7 @@ from .compression import GZipMiddleware
 from .cors import CORSMiddleware
 from .errors import ErrorMiddleware, ExceptionHandlers
 from .logging import AccessLogMiddleware, RequestIDMiddleware
+from .metrics import PrometheusMetricsMiddleware
 from .proxy import ProxyHeadersMiddleware
 from .ratelimit import MemoryRateLimitStore, RateLimitMiddleware, RateLimitStore
 from .security import SecurityHeadersMiddleware, TrustedHostMiddleware
@@ -28,6 +29,7 @@ __all__ = [
     "GZipMiddleware",
     "MemoryRateLimitStore",
     "Middleware",
+    "PrometheusMetricsMiddleware",
     "ProxyHeadersMiddleware",
     "RateLimitMiddleware",
     "RateLimitStore",
