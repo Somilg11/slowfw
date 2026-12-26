@@ -89,6 +89,45 @@ request; `check` moves the discovery earlier still, to a red build.
 
 Exit code `1` on failure, `0` on success.
 
+## `eval`
+
+Run an agent against a set of prompts and check its tool calls and final
+answers. Try the offline example from the repository root.
+
+```bash
+cd examples/ai-agent-mcp
+slowfw eval eval_agent:make_agent cases.jsonl --threshold 1
+```
+
+The first argument points to a synchronous, zero-argument factory. Return a
+fresh `Agent` with a new `MockLLMProvider` on each call so one case cannot
+consume another's scripted responses. The runner executes the fixture and its
+tools as Python code. Use trusted fixtures with local, side-effect-free tools.
+
+Each non-blank line of the UTF-8 file contains a JSON object with a non-empty
+`prompt` string and at least one expectation.
+
+```jsonl
+{"prompt":"T-101","expected_tools":["lookup_ticket"],"expected_output":{"ticket_id":"T-101","status":"open"}}
+{"prompt":"Check my ticket","expected_tools":[]}
+```
+
+- `expected_tools` checks the exact sequence of tool names across all steps,
+  including repeats. Use `[]` to require zero calls. Omit the field to skip this check.
+- `expected_output` checks the whole parsed answer as JSON. Object key order
+  is ignored. Array order and JSON representations such as `true` and `1` matter.
+  For a plain text agent, supply a string.
+
+A case passes when the run completes, all tools succeed and every specified
+check passes. The command writes one JSON report to stdout. Use `results` to
+locate a failing line and inspect its `status`, tool calls and individual
+`checks`. The report omits raw prompts and answers. Fixture prints go to stderr.
+
+`pass_rate` is the fraction of cases that pass. The command exits with `0` if
+this rate meets or exceeds `--threshold` (default `1.0`), or `1` if it falls
+below. An invalid fixture, empty or malformed dataset, or threshold outside
+`[0, 1]` gives exit code `2` and a diagnostic on stderr.
+
 ## `openapi`
 
 Dump the generated schema.

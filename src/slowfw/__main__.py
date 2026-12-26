@@ -7,6 +7,7 @@ Commands:
 ``openapi``   dump the generated schema to stdout or a file
 ``secret``    generate a cryptographically strong ``SECRET_KEY``
 ``new``       scaffold a project that is ready to deploy
+``eval``      run deterministic agent evaluation cases
 """
 
 from __future__ import annotations
@@ -151,6 +152,31 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from contextlib import redirect_stdout
+
+    from ._eval import run_eval
+    from .exceptions import ConfigurationError
+
+    if not 0 <= args.threshold <= 1:
+        print("--threshold must be between 0 and 1", file=sys.stderr)
+        return 2
+    # Keep stdout machine-readable even if the fixture or a tool prints.
+    with redirect_stdout(sys.stderr):
+        try:
+            factory = _load_app(args.fixture)
+        except (Exception, SystemExit) as exc:
+            print(f"slowfw eval: check fixture {args.fixture!r}: {exc}", file=sys.stderr)
+            return 2
+        try:
+            report = run_eval(factory, args.dataset, args.threshold)
+        except (ConfigurationError, OSError, UnicodeError) as exc:
+            print(f"slowfw eval: {exc}", file=sys.stderr)
+            return 2
+    print(json.dumps(report))
+    return 0 if report["pass_rate"] >= args.threshold else 1
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
     """Run an application's MCP server over STDIO or Streamable HTTP."""
     from .mcp import MCPServer
@@ -230,6 +256,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", default="mcp", choices=["mcp", "openai", "anthropic", "gemini"]
     )
     tools_parser.set_defaults(func=_cmd_tools)
+
+    eval_parser = sub.add_parser("eval", help="run deterministic agent evaluation cases")
+    eval_parser.add_argument("fixture", help="zero-argument agent factory, e.g. fixture:make_agent")
+    eval_parser.add_argument("dataset", help="path to a JSONL file of evaluation cases")
+    eval_parser.add_argument(
+        "--threshold", type=float, default=1.0, help="minimum pass rate from 0 to 1 (default: 1)"
+    )
+    eval_parser.set_defaults(func=_cmd_eval)
 
     mcp_parser = sub.add_parser("mcp", help="run an MCP server over stdio or HTTP")
     mcp_parser.add_argument("app")

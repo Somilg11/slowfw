@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `slowfw eval` to check agent tool calls and structured output against JSONL cases, report results as JSON and enforce a minimum pass rate in CI.
+
 ### Changed
 
 - Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.
