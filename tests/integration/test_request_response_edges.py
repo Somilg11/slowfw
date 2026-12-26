@@ -608,8 +608,30 @@ class TestBodyDecoding:
         if expected == 200:
             assert response.json() == {"name": "caf\xe9"}
 
-    @pytest.mark.parametrize("body", [b"", b'{"items": [1, 2]}'])
-    def test_repeated_json_reads(self, app, client, body):
+    def test_empty_json_reads_return_none(self, app, client):
+        @app.post("/json")
+        async def read_json(req, res: Response):
+            return res.json([await req.json(), await req.json()])
+
+        response = client.post("/json", data=b"", headers={"content-type": "application/json"})
+        assert response.status_code == 200
+        assert response.json() == [None, None]
+
+    def test_empty_json_populates_cache(self, app, client):
+        @app.post("/json")
+        async def read_json(req, res: Response):
+            # Two None results alone cannot distinguish a cache hit from a second parse.
+            before = req._json
+            await req.json()
+            return res.json({"changed": req._json is not before, "cached": req._json is None})
+
+        response = client.post("/json", data=b"", headers={"content-type": "application/json"})
+        assert response.status_code == 200
+        assert response.json() == {"changed": True, "cached": True}
+
+    def test_repeated_json_reads_reuse_object(self, app, client):
+        body = b'{"items": [1, 2]}'
+
         @app.post("/json")
         async def read_json(req, res: Response):
             first = await req.json()
@@ -618,4 +640,4 @@ class TestBodyDecoding:
 
         response = client.post("/json", data=body, headers={"content-type": "application/json"})
         assert response.status_code == 200
-        assert response.json() == {"value": json.loads(body) if body else None, "cached": True}
+        assert response.json() == {"value": json.loads(body), "cached": True}
