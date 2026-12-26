@@ -539,6 +539,183 @@ class OpenAICompatibleProvider:
             yield chunk
 
 
+
+class RetryableLLMProviderError(LLMProviderError):
+    """Raised when a provider failure is retryable."""
+
+
+class RetryLLMProvider:
+    """Wrapper that adds retry, exponential backoff, and fallback chain to an LLMProvider.
+
+    Usage::
+
+        primary = OpenAICompatibleProvider(...)
+        fallback = MockLLMProvider(responses=["fallback"])
+        provider = RetryLLMProvider(
+            primary,
+            fallbacks=[fallback],
+            max_attempts=3,
+            base_delay=0.1,
+            max_delay=2.0,
+        )
+    """
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        fallbacks: t.Sequence[LLMProvider] = (),
+        max_attempts: int = 3,
+        base_delay: float = 0.5,
+        max_delay: float = 30.0,
+        jitter: bool = True,
+        retryable: t.Callable[[Exception], bool] | None = None,
+    ) -> None:
+        self._primary = provider
+        self._fallbacks = list(fallbacks)
+        self._max_attempts = max(1, max_attempts)
+        self._base_delay = base_delay
+        self._max_delay = max_delay
+        self._jitter = jitter
+        self._retryable = retryable or (lambda exc: isinstance(exc, (LLMProviderError, TimeoutError, OSError)))
+
+    def _retry_delay(self, attempt: int) -> float:
+        import random
+
+        delay = min(self._base_delay * (2 ** (attempt - 1)), self._max_delay)
+        if self._jitter:
+            delay *= 0.5 + random.random() * 0.5  # noqa: S311
+        return delay
+
+    def _try_complete(
+        self,
+        provider: LLMProvider,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        response_format: dict[str, t.Any] | None,
+    ) -> LLMResponse:
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                return provider.complete(
+                    messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not self._retryable(exc) or attempt == self._max_attempts:
+                    raise
+                import time
+
+                time.sleep(self._retry_delay(attempt))
+        raise last_exc  # type: ignore[misc]
+
+    def complete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> LLMResponse:
+        providers = [self._primary, *self._fallbacks]
+        last_exc: Exception | None = None
+        for prov in providers:
+            try:
+                return self._try_complete(
+                    prov,
+                    messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
+            except Exception as exc:
+                last_exc = exc
+                continue
+        raise last_exc  # type: ignore[misc]
+
+    async def acomplete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> LLMResponse:
+        return self.complete(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+
+    def stream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> t.Iterator[LLMChunk]:
+        # Delegate to primary with retry on complete, then stream
+        resp = self.complete(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+        # If primary has stream, use it; otherwise chunk the response
+        if hasattr(self._primary, "stream"):
+            yield from self._primary.stream(
+                messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=response_format,
+            )
+        else:
+            words = resp.content.split(" ") if resp.content else []
+            for idx, word in enumerate(words):
+                suffix = " " if idx < len(words) - 1 else ""
+                yield LLMChunk(delta=word + suffix)
+            yield LLMChunk(
+                tool_calls=list(resp.tool_calls),
+                finish_reason=resp.finish_reason,
+                usage=resp.usage,
+            )
+
+    async def astream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> t.AsyncIterator[LLMChunk]:
+        for chunk in self.stream(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        ):
+            yield chunk
+
+
+
 def _safe_parse_json_dict(raw: str | dict[str, t.Any]) -> dict[str, t.Any]:
     if isinstance(raw, dict):
         return raw
