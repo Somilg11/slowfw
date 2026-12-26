@@ -101,9 +101,12 @@ class SQLiteMemoryStore:
     def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
         with self._lock:
             # Determine whether this is a new session.
-            exists = self._conn.execute(
-                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
-            ).fetchone() is not None
+            exists = (
+                self._conn.execute(
+                    "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                is not None
+            )
 
             # Enforce session cap for new sessions, evicting oldest by creation time.
             if not exists and self.max_sessions > 0:
