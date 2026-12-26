@@ -1,0 +1,2 @@
+{"prompt":"T-101","expected_tools":["lookup_ticket"],"expected_output":{"ticket_id":"T-101","status":"open"}}
+{"prompt":"Check my ticket","expected_tools":[],"expected_output":{"ticket_id":"","status":"missing ID"}}
