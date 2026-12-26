@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import typing as t
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ class SQLiteMemoryStore:
 
     Preserves Message fields and session separation. Supports retention
     (max_messages) and safe concurrent access via a lock + WAL mode.
+    Sessions are evicted by creation time when ``max_sessions`` is exceeded,
+    mirroring :class:`InMemoryStore`.
     """
 
     def __init__(
@@ -39,6 +42,18 @@ class SQLiteMemoryStore:
             "data TEXT NOT NULL,"
             "PRIMARY KEY (session_id, idx)"
             ")"
+        )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "session_id TEXT PRIMARY KEY,"
+            "created_at REAL NOT NULL"
+            ")"
+        )
+        # Migrate any sessions that pre-date the sessions table.
+        self._conn.execute(
+            "INSERT OR IGNORE INTO sessions (session_id, created_at) "
+            "SELECT DISTINCT session_id, ? FROM messages",
+            (time.time(),),
         )
         self._conn.commit()
 
@@ -85,14 +100,29 @@ class SQLiteMemoryStore:
 
     def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
         with self._lock:
-            # Enforce session cap
-            sessions = [
-                r[0]
-                for r in self._conn.execute("SELECT DISTINCT session_id FROM messages").fetchall()
-            ]
-            if session_id not in sessions and len(sessions) >= self.max_sessions:
-                oldest = sessions[0]
-                self._conn.execute("DELETE FROM messages WHERE session_id = ?", (oldest,))
+            # Determine whether this is a new session.
+            exists = self._conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone() is not None
+
+            # Enforce session cap for new sessions, evicting oldest by creation time.
+            if not exists and self.max_sessions > 0:
+                count = self._conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+                if count >= self.max_sessions:
+                    row = self._conn.execute(
+                        "SELECT session_id FROM sessions ORDER BY created_at ASC, rowid ASC LIMIT 1"
+                    ).fetchone()
+                    if row is not None:
+                        oldest = row[0]
+                        self._conn.execute("DELETE FROM messages WHERE session_id = ?", (oldest,))
+                        self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (oldest,))
+
+            if not exists:
+                self._conn.execute(
+                    "INSERT INTO sessions (session_id, created_at) VALUES (?, ?)",
+                    (session_id, time.time()),
+                )
+
             # Clear existing
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             # Trim
@@ -109,6 +139,7 @@ class SQLiteMemoryStore:
     def clear(self, session_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
             self._conn.commit()
 
     def close(self) -> None:
