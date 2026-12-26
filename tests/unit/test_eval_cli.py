@@ -51,25 +51,35 @@ def run_eval(tmp_path, monkeypatch, capsys):
     return run
 
 
-@pytest.mark.parametrize(("args", "expected_code"), [((), 1), (("--threshold", "0.5"), 0)])
-def test_threshold_counts_cases_and_includes_equality(run_eval, args, expected_code):
+@pytest.mark.parametrize(("threshold", "expected_code"), [(None, 1), (0.5, 0), (0.51, 1)])
+def test_threshold_counts_cases_and_includes_equality(run_eval, threshold, expected_code):
     dataset = """
     {"prompt":"A","expected_tools":["lookup"],"expected_output":{"resolved":true,"ticket":"T-1"}}
 
     {"prompt":"B","expected_tools":["lookup"],"expected_output":{"ticket":"T-1","resolved":1}}
     """
+    args = () if threshold is None else ("--threshold", str(threshold))
     code, captured = run_eval(dataset, *args)
     assert code == expected_code
     assert captured.err == ""
     report = json.loads(captured.out)
     assert (report["total"], report["passed"], report["failed"]) == (2, 1, 1)
     assert report["pass_rate"] == 0.5
-    assert report["threshold"] == (0.5 if args else 1.0)
+    assert report["threshold"] == (1.0 if threshold is None else threshold)
     first, second = report["results"]
     assert first["passed"] and first["checks"] == {"tools": True, "output": True}
     assert second["line"] == 4
     assert not second["passed"]
     assert second["checks"] == {"tools": True, "output": False}
+
+
+def test_zero_threshold_preserves_failed_results(run_eval):
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}', "--threshold", "0")
+    assert code == 0
+    report = json.loads(captured.out)
+    assert report["pass_rate"] == report["threshold"] == 0.0
+    assert report["failed"] == report["total"] == 1
+    assert not report["results"][0]["passed"]
 
 
 def test_empty_tool_list_is_an_assertion(run_eval):
@@ -143,6 +153,21 @@ def test_failed_runs_cannot_pass_even_when_expectations_match(run_eval):
     assert ok["passed"]
 
 
+def make_null_agent() -> Agent:
+    return Agent(provider=MockLLMProvider(["null"]), output_type=type(None))
+
+
+@pytest.mark.parametrize(("expected", "matches"), [(None, True), ("null", False)])
+def test_explicit_null_is_distinct_from_text(run_eval, expected, matches):
+    dataset = json.dumps({"prompt": "A", "expected_output": expected})
+    code, captured = run_eval(dataset, fixture="make_null_agent")
+    assert code == (0 if matches else 1)
+    result = json.loads(captured.out)["results"][0]
+    assert result["status"] == "completed"
+    assert result["checks"] == {"output": matches}
+    assert result["passed"] is matches
+
+
 @pytest.mark.parametrize(
     ("dataset", "message"),
     [
@@ -152,7 +177,10 @@ def test_failed_runs_cannot_pass_even_when_expectations_match(run_eval):
         ('{"prompt":""}', "prompt"),
         ('{"prompt":"A"}', "expected_tools"),
         ('{"prompt":"A","expected_tools":[1]}', "tool names"),
+        ('{"prompt":"A","expected_tools":[" "]}', "tool names"),
         ('{"prompt":"A","expected_tools":null}', "tool names"),
+        ('{"prompt":"A","expected_output":NaN}', "cases.jsonl:1:"),
+        ('{"prompt":"A","expected_output":Infinity}', "cases.jsonl:1:"),
         ('{"prompt":"A","expected_output":"ok","expected_tool":"lookup"}', "expected_tool"),
     ],
 )
@@ -174,14 +202,26 @@ def make_non_mock_agent() -> Agent:
     return Agent(provider=Mock(spec=LLMProvider))
 
 
+async def make_async_agent() -> Agent:
+    return make_agent()
+
+
 @pytest.mark.parametrize(
-    "fixture", [":factory", "missing", "__name__", "lookup", "make_non_mock_agent"]
+    ("fixture", "message"),
+    [
+        (":factory", "check fixture"),
+        ("missing", "has no attribute"),
+        ("__name__", "synchronous zero-argument factory"),
+        ("lookup", "check the agent factory"),
+        ("make_non_mock_agent", "MockLLMProvider"),
+        ("make_async_agent", "synchronous zero-argument factory"),
+    ],
 )
-def test_invalid_fixture(run_eval, fixture):
+def test_invalid_fixture(run_eval, fixture, message):
     code, captured = run_eval('{"prompt":"A","expected_tools":[]}', fixture=fixture)
     assert code == 2
     assert captured.out == ""
-    assert captured.err
+    assert message in captured.err
 
 
 def test_sample_runs_from_the_command_line():
