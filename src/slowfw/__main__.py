@@ -153,6 +153,7 @@ def _cmd_tools(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
+    import math
     from contextlib import redirect_stdout
 
     from ._eval import run_eval
@@ -161,15 +162,21 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if not 0 <= args.threshold <= 1:
         print("--threshold must be between 0 and 1", file=sys.stderr)
         return 2
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("--timeout must be a positive finite number", file=sys.stderr)
+        return 2
     # Keep stdout machine-readable even if the fixture or a tool prints.
     with redirect_stdout(sys.stderr):
         try:
             factory = _load_app(args.fixture)
         except (Exception, SystemExit) as exc:
-            print(f"slowfw eval: check fixture {args.fixture!r}: {exc}", file=sys.stderr)
+            print(
+                f"slowfw eval: check fixture {args.fixture!r} ({type(exc).__name__})",
+                file=sys.stderr,
+            )
             return 2
         try:
-            report = run_eval(factory, args.dataset, args.threshold)
+            report = run_eval(factory, args.dataset, args.threshold, timeout=args.timeout)
         except (ConfigurationError, OSError, UnicodeError) as exc:
             print(f"slowfw eval: {exc}", file=sys.stderr)
             return 2
@@ -262,6 +269,9 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("dataset", help="path to a JSONL file of evaluation cases")
     eval_parser.add_argument(
         "--threshold", type=float, default=1.0, help="minimum pass rate from 0 to 1 (default: 1)"
+    )
+    eval_parser.add_argument(
+        "--timeout", type=float, default=30.0, help="maximum seconds per case (default: 30)"
     )
     eval_parser.set_defaults(func=_cmd_eval)
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -210,7 +212,7 @@ async def make_async_agent() -> Agent:
     ("fixture", "message"),
     [
         (":factory", "check fixture"),
-        ("missing", "has no attribute"),
+        ("missing", "check fixture"),
         ("__name__", "synchronous zero-argument factory"),
         ("lookup", "check the agent factory"),
         ("make_non_mock_agent", "MockLLMProvider"),
@@ -224,9 +226,195 @@ def test_invalid_fixture(run_eval, fixture, message):
     assert message in captured.err
 
 
-def test_sample_runs_from_the_command_line():
+@pytest.mark.parametrize("error", [SystemExit(0), RuntimeError("secret_password")])
+def test_factory_failures_are_sanitized(run_eval, monkeypatch, error):
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", Mock(side_effect=error))
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}')
+    assert code == 2
+    assert captured.out == ""
+    assert "cases.jsonl:1:" in captured.err
+    assert type(error).__name__ in captured.err
+    assert "secret_password" not in captured.err
+
+
+@pytest.mark.parametrize("error", [SystemExit(0), RuntimeError("secret_password")])
+def test_import_failure_is_sanitized(run_eval, tmp_path, error):
+    (tmp_path / "broken_fixture.py").write_text(f"raise {error!r}")
+    sys.path.insert(0, str(tmp_path))
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}', fixture="broken_fixture:make")
+    assert code == 2
+    assert type(error).__name__ in captured.err
+    assert "secret_password" not in captured.err
+
+
+@pytest.fixture
+def eval_command(monkeypatch):
+    # Subprocesses don't inherit the sys.path entry from tests/conftest.py.
+    src = Path(__file__).resolve().parents[2] / "src"
+    monkeypatch.setenv("PYTHONPATH", str(src), prepend=os.pathsep)
+    return [sys.executable, "-m", "slowfw", "eval"]
+
+
+def test_exit_in_agent_run_is_a_failed_case(run_eval, monkeypatch):
+    class ExitingAgent(Agent):
+        async def run(self, prompt, **kwargs):
+            raise SystemExit(0)
+
+    agent = ExitingAgent(provider=MockLLMProvider())
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}')
+    assert code == 1 and captured.err == ""
+    result = json.loads(captured.out)["results"][0]
+    assert result["error"] == "SystemExit" and not result["passed"]
+
+
+def test_exit_in_handler_fails_only_that_case(tmp_path, eval_command):
+    # Use a subprocess so an escaping SystemExit cannot terminate or hang pytest.
+    (tmp_path / "fixture.py").write_text(
+        """from slowfw import Agent, LLMResponse, MockLLMProvider, ToolCall
+
+def stop() -> str:
+    raise SystemExit("secret_password")
+
+def respond(messages, tools):
+    if messages[-1].content == "exit":
+        raise SystemExit(0)
+    if messages[-1].content == "tool":
+        return LLMResponse(tool_calls=[ToolCall(id="1", name="stop")])
+    return "ok"
+
+def make():
+    return Agent(provider=MockLLMProvider(handler=respond), tools=[stop])
+"""
+    )
+    (tmp_path / "cases.jsonl").write_text(
+        '{"prompt":"exit","expected_output":"ok"}\n'
+        '{"prompt":"tool","expected_tools":["stop"]}\n'
+        '{"prompt":"next","expected_output":"ok"}'
+    )
+    proc = subprocess.run(
+        [*eval_command, "fixture:make", "cases.jsonl"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    provider, tool, following = json.loads(proc.stdout)["results"]
+    for failed in (provider, tool):
+        assert failed["status"] == "error" and failed["error"] == "SystemExit"
+        assert not failed["passed"]
+    assert following["passed"]
+
+
+@pytest.mark.parametrize("reuse", ["agent", "provider"])
+def test_rejects_reuse_across_nonconsecutive_cases(run_eval, monkeypatch, reuse):
+    first, second = make_agent(), make_agent()
+
+    def agents():
+        yield first
+        yield second
+        if reuse == "agent":
+            first.provider = MockLLMProvider(["ok"])
+            yield first
+        else:
+            yield Agent(provider=first.provider)
+
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", Mock(side_effect=agents()))
+    code, captured = run_eval('{"prompt":"A","expected_tools":["lookup"]}\n' * 3)
+    assert code == 2
+    assert "cases.jsonl:3:" in captured.err
+    assert "fresh Agent" in captured.err
+
+
+def test_many_fresh_agents_are_accepted(run_eval):
+    code, captured = run_eval('{"prompt":"A","expected_tools":["lookup"]}\n' * 50)
+    assert code == 0
+    assert json.loads(captured.out)["passed"] == 50
+
+
+@dataclass
+class Labels:
+    values: set[str]
+    frozen: frozenset[str]
+    ordered: list[int]
+
+
+@pytest.mark.parametrize("values", [["red", "green", "blue"], ["blue", "green", "red"]])
+def test_nested_sets_have_stable_order(run_eval, monkeypatch, values):
+    reply = json.dumps({"values": values, "frozen": values, "ordered": [2, 1]})
+    agent = Agent(provider=MockLLMProvider([reply]), output_type=Labels)
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    labels = ["blue", "green", "red"]
+    expected = {"values": labels, "frozen": labels, "ordered": [2, 1]}
+    code, captured = run_eval(json.dumps({"prompt": "A", "expected_output": expected}))
+    assert code == 0
+    assert json.loads(captured.out)["passed"] == 1
+
+
+def test_recursion_limit_in_dataset(run_eval, monkeypatch):
+    monkeypatch.setattr("slowfw._eval.json.loads", Mock(side_effect=RecursionError))
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}')
+    assert code == 2
+    assert "cases.jsonl:1:" in captured.err
+
+
+def test_recursion_limit_in_output(run_eval, monkeypatch):
+    monkeypatch.setattr("slowfw._eval._default_json", Mock(side_effect=RecursionError))
+    code, captured = run_eval('{"prompt":"A","expected_output":{}}')
+    assert code == 1
+    assert json.loads(captured.out)["results"][0]["checks"] == {"output": False}
+
+
+def test_invalid_later_case_prevents_all_execution(run_eval, monkeypatch):
+    factory = Mock(side_effect=make_agent)
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", factory)
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}\n\n{"prompt":"B"}')
+    assert code == 2
+    assert "cases.jsonl:3:" in captured.err
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_rejects_invalid_timeout(run_eval, monkeypatch, timeout):
+    agent = make_agent()
+    agent.timeout_seconds = timeout
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}')
+    assert code == 2
+    assert "timeout_seconds" in captured.err
+    assert not agent.provider.calls
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_invalid_cli_timeout(run_eval, value):
+    code, captured = run_eval('{"prompt":"A","expected_tools":[]}', "--timeout", value)
+    assert code == 2 and captured.out == ""
+    assert "--timeout must be a positive finite number" in captured.err
+
+
+@pytest.mark.parametrize(("args", "expected"), [((), 30.0), (("--timeout", "2.5"), 2.5)])
+def test_default_timeout_and_fixture_override(run_eval, monkeypatch, args, expected):
+    async def wait_for_cancel(step):
+        await asyncio.sleep(1)
+
+    first, second = make_agent(), make_agent()
+    first.timeout_seconds = 0.01
+    first.on_step = wait_for_cancel
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", Mock(side_effect=[first, second]))
+    code, captured = run_eval('{"prompt":"A","expected_tools":["lookup"]}\n' * 2, *args)
+    assert code == 1
+    failed, passed = json.loads(captured.out)["results"]
+    assert failed["status"] == "error" and not failed["passed"]
+    assert passed["passed"]
+    assert first.timeout_seconds == 0.01
+    assert second.timeout_seconds == expected
+
+
+def test_sample_runs_from_the_command_line(eval_command):
     example = Path(__file__).resolve().parents[2] / "examples" / "ai-agent-mcp"
-    command = [sys.executable, "-m", "slowfw", "eval", "eval_agent:make_agent", "cases.jsonl"]
+    command = [*eval_command, "eval_agent:make_agent", "cases.jsonl"]
     first = subprocess.check_output(command, cwd=example, text=True)
     assert first == subprocess.check_output(command, cwd=example, text=True)
     report = json.loads(first)
