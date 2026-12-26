@@ -448,6 +448,58 @@ class TestAgentRuntime:
         assert result.content == "42"
 
 
+    def test_memory_retention_zero_cap(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+        store = InMemoryStore(max_messages=0)
+        msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
+        store.save("s1", msgs)
+        assert len(store.load("s1")) == 5
+
+    def test_memory_retention_bounded(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+        store = InMemoryStore(max_messages=3)
+        msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert len(loaded) == 3
+        assert loaded[0].content == "m2"
+
+    def test_memory_retention_clear(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+        store = InMemoryStore(max_messages=10)
+        store.save("s1", [Message(role="user", content="hi")])
+        assert len(store.load("s1")) == 1
+        store.clear("s1")
+        assert store.load("s1") == []
+
+    def test_memory_retention_tool_call_turn(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message, ToolCall
+        store = InMemoryStore(max_messages=4)
+        msgs = [
+            Message(role="user", content="weather?"),
+            Message(role="assistant", content="", tool_calls=[ToolCall(id="c1", name="get_temp", arguments={})]),
+            Message(role="tool", content='{"temp": 21}', tool_call_id="c1"),
+            Message(role="assistant", content="It is 21C"),
+        ]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert len(loaded) == 4
+        # With cap of 2, trims to last 2
+        store2 = InMemoryStore(max_messages=2)
+        store2.save("s1", msgs)
+        loaded2 = store2.load("s1")
+        assert len(loaded2) == 2
+
+    def test_memory_retention_sessions_isolated(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+        store = InMemoryStore(max_messages=10)
+        store.save("s1", [Message(role="user", content="hello")])
+        store.save("s2", [Message(role="user", content="world")])
+        assert store.load("s1")[0].content == "hello"
+        assert store.load("s2")[0].content == "world"
+
+
+
 class TestMCPServer:
     def _build_app(self) -> SlowAPI:
         app = SlowAPI(title="Demo MCP", version="1.2.3", providers=[_SampleMultiplier])

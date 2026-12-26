@@ -59,7 +59,21 @@ class MemoryStore(t.Protocol):
 
 
 class InMemoryStore:
-    """Thread-safe in-process conversation store with an optional turn cap."""
+    """Thread-safe in-process conversation store with an optional message cap.
+
+    Retention policy
+    ----------------
+    History is trimmed to the most recent ``max_messages`` entries by simple
+    slicing (``messages[-max_messages:]``).  When the cap falls inside a
+    tool-call turn (assistant message with tool calls followed by tool-result
+    messages) the leading fragment is dropped, so a retained history may start
+    with a tool result or an assistant follow-up rather than a user message.
+    Callers that need whole-turn retention should set ``max_messages`` high
+    enough to cover complete turns or implement a custom ``MemoryStore``.
+
+    ``max_messages == 0`` disables trimming entirely (all messages kept).
+    ``clear(session_id)`` removes the session outright.
+    """
 
     def __init__(self, *, max_messages: int = 100, max_sessions: int = 10_000) -> None:
         self._sessions: dict[str, list[Message]] = {}
