@@ -126,18 +126,20 @@ non-blank line of the UTF-8 file contains a JSON object with a non-empty
 - `expected_output` checks the whole parsed answer as JSON. Object key order
   is ignored. Array order and JSON representations such as `true` and `1` matter.
   For a plain text agent, supply a string. For sets and frozen sets, supply
-  an array sorted by each element's JSON encoding. The runner reads Pydantic
-  models in Python mode to preserve sets until sorting. If two keys map to
-  the same JSON name, the output check fails.
+  an array sorted by each element's JSON encoding. For Pydantic models, use
+  the model's JSON representation, including its formatting of decimals and
+  durations. The runner uses the original containers to distinguish sets from
+  ordered arrays. If two keys map to the same JSON name, the output check fails.
 
 A case passes when the run completes, all tools succeed and every specified
 check passes. The command writes one JSON report to stdout. Use `results` to
 locate a failing line and inspect its `status`, tool calls and individual
 `checks`. The report omits raw prompts and answers. Fixture prints and output
-from subprocesses that inherit stdout go to stderr. Keep sensitive data out
-of fixture logs.
+from subprocesses that inherit stdout go to stderr. If the launcher closes
+stderr, the runner discards diagnostics and still writes the report to stdout.
+Keep sensitive data out of fixture logs.
 
-During evaluation, `on_step` receives a copy so redacting a step cannot
+During evaluation, each `on_step` callback receives a copy so redacting a step cannot
 change the tool names or hide a failure. If a tool or hook cancels a case,
 the runner reports the error and continues with the next case.
 

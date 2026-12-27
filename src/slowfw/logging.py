@@ -66,7 +66,7 @@ class ConsoleFormatter(logging.Formatter):
 
     def __init__(self, *, colour: bool | None = None) -> None:
         super().__init__()
-        self.colour = sys.stderr.isatty() if colour is None else colour
+        self.colour = (sys.stderr is not None and sys.stderr.isatty()) if colour is None else colour
 
     def format(self, record: logging.LogRecord) -> str:
         stamp = datetime.fromtimestamp(record.created).strftime("%H:%M:%S.%f")[:-3]
@@ -108,7 +108,12 @@ def configure_logging(
     for existing in list(logger.handlers):
         logger.removeHandler(existing)
 
-    handler = logging.StreamHandler(stream or sys.stderr)
+    # Python sets sys.stderr to None when the launcher closes fd 2.
+    handler: logging.Handler
+    if stream is None and sys.stderr is None:
+        handler = logging.NullHandler()
+    else:
+        handler = logging.StreamHandler(stream)
     handler.setFormatter(
         JSONFormatter(service=service, version=version) if json_output else ConsoleFormatter()
     )

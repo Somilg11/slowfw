@@ -6,7 +6,6 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakValueDictionary
@@ -20,6 +19,32 @@ from .response import _default_json
 def _encode(value: Any) -> str:
     # Ignore object key order without treating JSON true and 1 as equal.
     return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def _order_model_sets(source: Any, rendered: Any) -> Any:
+    """Keep Pydantic's JSON values, using the original containers only to identify sets."""
+    if getattr(type(source), "__pydantic_root_model__", False):
+        source = source.root
+    if isinstance(rendered, dict):
+        if isinstance(source, dict):
+            # JSON object keys are strings even when the model coerced them.
+            fields = {_encode(k) if isinstance(k, bool) else str(k): v for k, v in source.items()}
+            if len(fields) != len(source):
+                raise ValueError("duplicate JSON object key after conversion")
+        else:
+            fields = dict(getattr(source, "__dict__", {}))
+            for name, field in getattr(type(source), "model_fields", {}).items():
+                if field.serialization_alias and name in fields:
+                    fields.setdefault(field.serialization_alias, fields[name])
+        return {key: _order_model_sets(fields.get(key), item) for key, item in rendered.items()}
+    if isinstance(rendered, list) and isinstance(source, (list, tuple, set, frozenset)):
+        if len(rendered) == len(source):
+            rendered = [
+                _order_model_sets(raw, item) for raw, item in zip(source, rendered, strict=True)
+            ]
+        if isinstance(source, (set, frozenset)):
+            return sorted(rendered, key=_encode)
+    return rendered
 
 
 def _canonical(value: Any) -> Any:
@@ -44,8 +69,7 @@ def _canonical(value: Any) -> Any:
             items.sort(key=_encode)
         return items
     if hasattr(value, "model_dump"):
-        # Pydantic's JSON mode would turn sets into arbitrarily ordered lists.
-        return _canonical(value.model_dump(mode="python"))
+        return _order_model_sets(value, _default_json(value))
     return _canonical(_default_json(value))
 
 
@@ -82,10 +106,8 @@ def _parse_case(line: str) -> _Case:
 
 
 async def _run_agent(agent: Agent, prompt: str) -> AgentRunResult | SystemExit:
-    # A hook may redact the same step that the agent returns for scoring.
-    hook = agent.on_step
-    if hook is not None:
-        agent.on_step = lambda step: hook(deepcopy(step))
+    previous = agent._isolate_step_hooks
+    agent._isolate_step_hooks = True
     try:
         return await agent.run(prompt)
     except SystemExit as exc:
@@ -93,7 +115,7 @@ async def _run_agent(agent: Agent, prompt: str) -> AgentRunResult | SystemExit:
         # exit here too, or asyncio can log the exception message during shutdown.
         return exc
     finally:
-        agent.on_step = hook
+        agent._isolate_step_hooks = previous
 
 
 def _run_case(agent: Agent, case: _Case, line: int) -> dict[str, Any]:

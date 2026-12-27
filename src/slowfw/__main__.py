@@ -13,12 +13,14 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib
 import json
 import os
 import secrets
 import sys
 import typing as t
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 
 from ._version import __version__
 
@@ -152,30 +154,46 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _redirect_eval_output(stack: ExitStack) -> None:
+    # Reserve fd 2 before dup(1) can reuse it when the launcher closed stderr.
+    try:
+        os.fstat(2)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        sink = stack.enter_context(open(os.devnull, "w"))
+        if sink.fileno() != 2:  # stdin may also have been closed
+            os.dup2(sink.fileno(), 2)
+            stack.callback(os.close, 2)
+        stack.enter_context(redirect_stderr(sink))
+
+    # Child processes inherit fd 1 independently of Python's sys.stdout.
+    # Flush buffered writes on both sides of the swap.
+    sys.stdout.flush()
+    inheritable = os.get_inheritable(1)
+    saved_stdout = os.dup(1)
+    stack.callback(os.close, saved_stdout)
+    os.dup2(2, 1)
+    stack.callback(os.dup2, saved_stdout, 1, inheritable=inheritable)
+    stack.callback(sys.stdout.flush)
+    stack.enter_context(redirect_stdout(sys.stderr))
+
+
 def _cmd_eval(args: argparse.Namespace) -> int:
     import asyncio
     import math
-    from contextlib import ExitStack, redirect_stdout
 
     from ._eval import run_eval
     from .exceptions import ConfigurationError
 
-    if not 0 <= args.threshold <= 1:
-        print("--threshold must be between 0 and 1", file=sys.stderr)
-        return 2
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        print("--timeout must be a positive finite number", file=sys.stderr)
-        return 2
-    # Reserve stdout for the report. Child processes inherit fd 1, independently
-    # of Python's sys.stdout. Flush buffered writes on both sides of the swap.
     with ExitStack() as stack:
-        sys.stdout.flush()
-        saved_stdout = os.dup(1)
-        stack.callback(os.close, saved_stdout)
-        os.dup2(2, 1)
-        stack.callback(os.dup2, saved_stdout, 1)
-        stack.callback(sys.stdout.flush)
-        stack.enter_context(redirect_stdout(sys.stderr))
+        _redirect_eval_output(stack)
+        if not 0 <= args.threshold <= 1:
+            print("--threshold must be between 0 and 1", file=sys.stderr)
+            return 2
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            print("--timeout must be a positive finite number", file=sys.stderr)
+            return 2
         try:
             factory = _load_app(args.fixture)
         except (Exception, SystemExit, asyncio.CancelledError) as exc:

@@ -8,6 +8,8 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -176,6 +178,41 @@ def test_hook_cannot_hide_tool_errors_or_rename_calls(run_eval, monkeypatch):
     assert agent.on_step is scrub
 
 
+def test_replacement_hook_cannot_turn_a_tool_failure_into_a_pass(run_eval, monkeypatch):
+    seen = []
+
+    async def redact(step):
+        seen.append(step.step)
+        step.tool_calls.clear()
+        step.tool_results.clear()
+
+    def change_hook(step):
+        agent.on_step = redact
+
+    first = ToolCall(id="1", name="lookup", arguments={"ticket": "T-1"})
+    second = ToolCall(id="2", name="missing")
+    agent = Agent(
+        tools=[lookup],
+        provider=MockLLMProvider(
+            [LLMResponse(tool_calls=[first]), LLMResponse(tool_calls=[second]), "ok"]
+        ),
+        on_step=change_hook,
+    )
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    code, captured = run_eval('{"prompt":"A","expected_output":"ok"}')
+    result = json.loads(captured.out)["results"][0]
+    assert seen == [2, 3]
+    assert code == 1 and not result["passed"]
+    assert result["tools"] == ["lookup", "missing"]
+    assert result["tool_errors"] == ["missing"]
+
+
+def test_normal_agent_runs_keep_their_hook_semantics():
+    agent = make_agent()
+    agent.on_step = lambda step: step.tool_results.clear()
+    assert agent.run_sync("A").steps[0].tool_results == []
+
+
 def test_cancelled_hook_fails_only_its_case(run_eval, monkeypatch):
     def cancel(step):
         raise asyncio.CancelledError("secret_password")
@@ -324,6 +361,48 @@ def make():
     assert proc.stderr.splitlines() == ["import log", "child log", "buffered log"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file descriptor inheritance")
+@pytest.mark.parametrize("close_stdin", [False, True])
+def test_eval_without_stderr(tmp_path, eval_command, close_stdin):
+    (tmp_path / "fixture.py").write_text(
+        """import os
+from slowfw import Agent, MockLLMProvider
+
+def make():
+    print("fixture log")
+    os.write(1, b"tool log")
+    return Agent(provider=MockLLMProvider(["ok"]))
+"""
+    )
+    (tmp_path / "cases.jsonl").write_text('{"prompt":"A","expected_output":"ok"}')
+    # Close the descriptors before Python starts, as a detached launcher might.
+    launcher = """
+import os, sys
+os.close(2)
+if sys.argv[1] == "True":
+    os.close(0)
+os.execv(sys.executable, sys.argv[2:])
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            launcher,
+            str(close_stdin),
+            *eval_command,
+            "fixture:make",
+            "cases.jsonl",
+        ],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout)["passed"] == 1
+
+
 def test_exit_in_agent_run_is_a_failed_case(run_eval, monkeypatch):
     class ExitingAgent(Agent):
         async def run(self, prompt, **kwargs):
@@ -465,6 +544,60 @@ def test_model_sets_are_sorted_before_they_become_arrays(run_eval, monkeypatch):
     code, captured = run_eval('{"prompt":"A","expected_output":{"values":[10,2]}}')
     assert code == 0
     assert json.loads(captured.out)["passed"] == 1
+
+
+def test_model_json_conversions_survive_set_sorting(run_eval, monkeypatch):
+    pydantic = pytest.importorskip("pydantic")
+
+    class Metrics(pydantic.BaseModel):
+        duration: timedelta
+        cost: Decimal
+        groups: list[set[int]]
+        order: list[int]
+
+    expected = {
+        "duration": "P3DT12H30M5S",
+        "cost": "3.50",
+        "groups": [[10, 2]],
+        "order": [2, 10],
+    }
+    reply = json.dumps(expected)
+
+    def make():
+        return Agent(provider=MockLLMProvider([reply]), output_type=Metrics)
+
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", make)
+    cases = [expected, {**expected, "cost": 3.5}, {**expected, "order": [10, 2]}]
+    code, captured = run_eval(
+        "\n".join(json.dumps({"prompt": "A", "expected_output": case}) for case in cases)
+    )
+    assert code == 1
+    assert [r["passed"] for r in json.loads(captured.out)["results"]] == [True, False, False]
+
+
+def test_model_root_preserves_json_serializers_and_sorts_nested_sets():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Record(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        groups: dict[int, frozenset[int]] = pydantic.Field(serialization_alias="teams")
+        order: list[int]
+
+        @pydantic.field_serializer("order", when_used="json")
+        def first_only(self, values):
+            return values[:1]
+
+    record = Record(groups={1: [2, 10]}, order=[2, 1])
+    batch = pydantic.RootModel[list[Record]]([record])
+    key = "teams" if "teams" in record.model_dump(mode="json") else "groups"
+    assert json.loads(_json(batch)) == [{key: {"1": [10, 2]}, "order": [2]}]
+
+
+def test_model_cannot_silently_drop_a_colliding_key():
+    pydantic = pytest.importorskip("pydantic")
+    scores = pydantic.RootModel[dict[int | str, int]]({1: 100, "1": 0})
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        _json(scores)
 
 
 def test_recursion_limit_in_dataset(run_eval, monkeypatch):
