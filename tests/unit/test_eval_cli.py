@@ -7,9 +7,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -213,6 +216,43 @@ def test_normal_agent_runs_keep_their_hook_semantics():
     assert agent.run_sync("A").steps[0].tool_results == []
 
 
+def test_normal_agent_runs_keep_the_original_serialization_error():
+    call = ToolCall(id="1", name="lookup", arguments={"ticket": threading.Lock()})
+    agent = Agent(provider=MockLLMProvider([LLMResponse(tool_calls=[call])]), tools=[lookup])
+    with pytest.raises(TypeError, match="not JSON serialisable"):
+        agent.run_sync("A")
+
+
+def test_unsupported_tool_arguments_and_step_copies_fail_only_their_case(run_eval, monkeypatch):
+    class CannotCopy(dict):
+        def __deepcopy__(self, memo):
+            raise TypeError("secret_password")
+
+    hook = Mock()
+
+    def scripted(arguments):
+        call = ToolCall(id="1", name="lookup", arguments=arguments)
+        return Agent(
+            provider=MockLLMProvider([LLMResponse(tool_calls=[call]), "ok"]),
+            tools=[lookup],
+            on_step=hook,
+        )
+
+    agents = [
+        scripted({"ticket": threading.Lock()}),
+        scripted(CannotCopy(ticket="T-1")),
+        make_agent(),
+    ]
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", Mock(side_effect=agents))
+    code, captured = run_eval('{"prompt":"A","expected_tools":["lookup"]}\n' * 3)
+    assert code == 1 and "secret_password" not in captured.out + captured.err
+    invalid, uncopyable, valid = json.loads(captured.out)["results"]
+    assert invalid["error"] == "InvalidToolArguments"
+    assert uncopyable["error"] == "StepCopyError"
+    assert valid["passed"]
+    hook.assert_not_called()
+
+
 def test_cancelled_hook_fails_only_its_case(run_eval, monkeypatch):
     def cancel(step):
         raise asyncio.CancelledError("secret_password")
@@ -365,12 +405,13 @@ def make():
 @pytest.mark.parametrize("close_stdin", [False, True])
 def test_eval_without_stderr(tmp_path, eval_command, close_stdin):
     (tmp_path / "fixture.py").write_text(
-        """import os
+        """import os, subprocess, sys
 from slowfw import Agent, MockLLMProvider
 
 def make():
     print("fixture log")
     os.write(1, b"tool log")
+    subprocess.run([sys.executable, "-c", "import os; os.write(2, b'child log')"], check=True)
     return Agent(provider=MockLLMProvider(["ok"]))
 """
     )
@@ -532,27 +573,79 @@ def test_nested_frozensets_convert_each_element_once():
     item.model_dump.assert_called_once()
 
 
-def test_model_sets_are_sorted_before_they_become_arrays(run_eval, monkeypatch):
+def test_model_sets_fail_only_when_comparing_output(run_eval, monkeypatch):
     pydantic = pytest.importorskip("pydantic")
 
     class Scores(pydantic.BaseModel):
         values: set[int]
 
-    agent = Agent(provider=MockLLMProvider(['{"values":[2,10]}']), output_type=Scores)
-    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
-    # Sort by JSON encoding, so "10" comes before "2".
-    code, captured = run_eval('{"prompt":"A","expected_output":{"values":[10,2]}}')
-    assert code == 0
-    assert json.loads(captured.out)["passed"] == 1
+    def make():
+        return Agent(provider=MockLLMProvider(['{"values":[2,10]}']), output_type=Scores)
+
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", make)
+    code, captured = run_eval(
+        '{"prompt":"A","expected_output":{"values":[10,2]}}\n'
+        '{"prompt":"B","expected_output":{"values":[2,10]}}\n'
+        '{"prompt":"C","expected_tools":[]}'
+    )
+    assert code == 1
+    first, second, tools_only = json.loads(captured.out)["results"]
+    for result in (first, second):
+        assert result["status"] == "completed" and not result["checks"]["output"]
+        assert "ordered lists" in result["hint"]
+    assert tools_only["passed"]
 
 
-def test_model_json_conversions_survive_set_sorting(run_eval, monkeypatch):
+def test_model_sets_in_nested_containers():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Color(str, Enum):
+        RED = "red"
+
+    @dataclass(slots=True)
+    class Group:
+        values: list[int] | set[int]
+
+    class Extras(pydantic.BaseModel, extra="allow"):
+        pass
+
+    group = pydantic.RootModel[Group]
+    assert json.loads(_json(group(Group([3, 1])))) == {"values": [3, 1]}
+    inner = pydantic.RootModel[set[int]]
+    for model in (
+        pydantic.RootModel[inner](inner({2, 10})),
+        pydantic.RootModel[dict[Color, frozenset[int]]]({"red": [2, 10]}),
+        group(Group({2, 10})),
+        pydantic.RootModel[deque[set[int]]](deque([{2, 10}])),
+        Extras(values={2, 10}),
+    ):
+        with pytest.raises(ValueError, match="ordered lists"):
+            _json(model)
+
+
+def test_custom_serializer_cannot_transfer_set_order_to_a_list():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Pair(pydantic.BaseModel):
+        pair: tuple[list[int], list[int] | set[int]]
+
+        @pydantic.field_serializer("pair", when_used="json")
+        def reverse(self, values):
+            return [list(values[1]), values[0]]
+
+    ordered = Pair(pair=([3, 1], [10, 2]))
+    assert json.loads(_json(ordered)) == {"pair": [[10, 2], [3, 1]]}
+    with pytest.raises(ValueError, match="ordered lists"):
+        _json(Pair(pair=([3, 1], {2, 10})))
+
+
+def test_model_json_conversions_preserve_array_order(run_eval, monkeypatch):
     pydantic = pytest.importorskip("pydantic")
 
     class Metrics(pydantic.BaseModel):
         duration: timedelta
         cost: Decimal
-        groups: list[set[int]]
+        groups: list[list[int]]
         order: list[int]
 
     expected = {
@@ -575,12 +668,12 @@ def test_model_json_conversions_survive_set_sorting(run_eval, monkeypatch):
     assert [r["passed"] for r in json.loads(captured.out)["results"]] == [True, False, False]
 
 
-def test_model_root_preserves_json_serializers_and_sorts_nested_sets():
+def test_model_root_preserves_json_serializers_and_aliases():
     pydantic = pytest.importorskip("pydantic")
 
     class Record(pydantic.BaseModel):
         model_config = pydantic.ConfigDict(serialize_by_alias=True)
-        groups: dict[int, frozenset[int]] = pydantic.Field(serialization_alias="teams")
+        groups: dict[int, list[int]] = pydantic.Field(serialization_alias="teams")
         order: list[int]
 
         @pydantic.field_serializer("order", when_used="json")
@@ -590,14 +683,21 @@ def test_model_root_preserves_json_serializers_and_sorts_nested_sets():
     record = Record(groups={1: [2, 10]}, order=[2, 1])
     batch = pydantic.RootModel[list[Record]]([record])
     key = "teams" if "teams" in record.model_dump(mode="json") else "groups"
-    assert json.loads(_json(batch)) == [{key: {"1": [10, 2]}, "order": [2]}]
+    assert json.loads(_json(batch)) == [{key: {"1": [2, 10]}, "order": [2]}]
 
 
 def test_model_cannot_silently_drop_a_colliding_key():
     pydantic = pytest.importorskip("pydantic")
-    scores = pydantic.RootModel[dict[int | str, int]]({1: 100, "1": 0})
-    with pytest.raises(ValueError, match="duplicate JSON object key"):
-        _json(scores)
+
+    class Color(Enum):
+        RED = "red"
+
+    scores = pydantic.RootModel[dict]
+    for key, name in ((1, "1"), (Color.RED, "red"), ((1, 2), "1,2")):
+        with pytest.raises(ValueError, match="duplicate JSON object key"):
+            _json(scores({key: 100, name: 0}))
+    distinct = scores({Color.RED: 100, "Color.RED": 0})
+    assert json.loads(_json(distinct)) == {"red": 100, "Color.RED": 0}
 
 
 def test_recursion_limit_in_dataset(run_eval, monkeypatch):

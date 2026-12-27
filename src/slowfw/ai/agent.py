@@ -50,6 +50,14 @@ __all__ = [
 ]
 
 
+class InvalidToolArguments(TypeError):
+    """A scripted tool call has arguments that cannot be encoded as JSON."""
+
+
+class StepCopyError(TypeError):
+    """The step could not be copied safely for an evaluation hook."""
+
+
 @t.runtime_checkable
 class MemoryStore(t.Protocol):
     """Persistence contract for multi-turn agent conversation history."""
@@ -349,7 +357,13 @@ class Agent:
                         )
                         return result
 
-                    sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, default=_default_json)}"
+                    try:
+                        arguments = json.dumps(tc.arguments, sort_keys=True, default=_default_json)
+                    except (TypeError, ValueError, RecursionError) as exc:
+                        if self._isolate_step_hooks:
+                            raise InvalidToolArguments from exc
+                        raise
+                    sig = f"{tc.name}:{arguments}"
                     if self.detect_loops and sig in seen_signatures:
                         tool_res = ToolResult(
                             content=f"Loop detected: tool '{tc.name}' was already called with identical arguments. Provide a final answer or try different arguments.",
@@ -437,7 +451,12 @@ class Agent:
             steps.append(step_record)
             if self.on_step is not None:
                 # Eval scores the stored step. Protect it even if a hook replaces itself.
-                step = deepcopy(step_record) if self._isolate_step_hooks else step_record
+                step = step_record
+                if self._isolate_step_hooks:
+                    try:
+                        step = deepcopy(step_record)
+                    except Exception as exc:
+                        raise StepCopyError from exc
                 await maybe_await(self.on_step(step))
             if has_tool_calls:
                 await _emit("step", step_record.to_dict())

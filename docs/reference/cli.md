@@ -125,11 +125,16 @@ non-blank line of the UTF-8 file contains a JSON object with a non-empty
   including repeats. Use `[]` to require zero calls. Omit the field to skip this check.
 - `expected_output` checks the whole parsed answer as JSON. Object key order
   is ignored. Array order and JSON representations such as `true` and `1` matter.
-  For a plain text agent, supply a string. For sets and frozen sets, supply
-  an array sorted by each element's JSON encoding. For Pydantic models, use
-  the model's JSON representation, including its formatting of decimals and
-  durations. The runner uses the original containers to distinguish sets from
-  ordered arrays. If two keys map to the same JSON name, the output check fails.
+  For a plain text agent, supply a string. For Python sets and frozen sets,
+  supply an array sorted by each element's JSON encoding. If two keys map
+  to the same JSON name, the output check fails.
+
+For Pydantic models, match the model's JSON representation, including custom
+serializers and the formatting of decimals and durations. Use ordered lists
+for collection fields. A serializer can rearrange fields, so the runner
+cannot reliably tell which arrays came from sets. A set or frozen set in a
+model field fails the output check and adds a `hint` to the result.
+Cases that check only tool calls skip output comparison.
 
 A case passes when the run completes, all tools succeed and every specified
 check passes. The command writes one JSON report to stdout. Use `results` to
@@ -137,11 +142,16 @@ locate a failing line and inspect its `status`, tool calls and individual
 `checks`. The report omits raw prompts and answers. Fixture prints and output
 from subprocesses that inherit stdout go to stderr. If the launcher closes
 stderr, the runner discards diagnostics and still writes the report to stdout.
+Native libraries that buffer stdout must flush it before the tool returns
+or write diagnostics to stderr. A delayed flush can corrupt the JSON report.
 Keep sensitive data out of fixture logs.
 
 During evaluation, each `on_step` callback receives a copy so redacting a step cannot
-change the tool names or hide a failure. If a tool or hook cancels a case,
-the runner reports the error and continues with the next case.
+change the tool names or hide a failure. For `InvalidToolArguments`, check
+that `ToolCall.arguments` contains JSON-compatible values. For `StepCopyError`,
+check that the step, including its tool arguments, supports `deepcopy`.
+The runner skips the hook if copying fails. A failed copy or a cancellation
+from a tool or hook fails only the current case.
 
 Tool history only includes steps returned by the agent. If a provider or hook
 raises an unhandled exception, the report omits partial tool history. A timeout

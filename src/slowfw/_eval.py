@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -21,30 +21,35 @@ def _encode(value: Any) -> str:
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
-def _order_model_sets(source: Any, rendered: Any) -> Any:
-    """Keep Pydantic's JSON values, using the original containers only to identify sets."""
-    if getattr(type(source), "__pydantic_root_model__", False):
-        source = source.root
-    if isinstance(rendered, dict):
-        if isinstance(source, dict):
-            # JSON object keys are strings even when the model coerced them.
-            fields = {_encode(k) if isinstance(k, bool) else str(k): v for k, v in source.items()}
-            if len(fields) != len(source):
+class _UnorderedModelOutput(ValueError):
+    hint = "Use ordered lists instead of sets in Pydantic output fields."
+
+
+def _validate_model_output(value: Any) -> None:
+    """Check the raw fields before a serializer can reorder or replace them."""
+    if isinstance(value, (set, frozenset)):
+        raise _UnorderedModelOutput(_UnorderedModelOutput.hint)
+    if hasattr(type(value), "model_fields"):
+        for name in type(value).model_fields:
+            _validate_model_output(getattr(value, name, None))
+        if value.model_extra:
+            _validate_model_output(value.model_extra)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            _validate_model_output(getattr(value, field.name))
+    elif isinstance(value, Mapping):
+        if any(not isinstance(key, str) for key in value):
+            # Only Pydantic models reach here. Convert just the keys so field
+            # serializers still run once and enum and tuple keys use JSON names.
+            from pydantic_core import to_jsonable_python
+
+            if len(to_jsonable_python(dict.fromkeys(value))) != len(value):
                 raise ValueError("duplicate JSON object key after conversion")
-        else:
-            fields = dict(getattr(source, "__dict__", {}))
-            for name, field in getattr(type(source), "model_fields", {}).items():
-                if field.serialization_alias and name in fields:
-                    fields.setdefault(field.serialization_alias, fields[name])
-        return {key: _order_model_sets(fields.get(key), item) for key, item in rendered.items()}
-    if isinstance(rendered, list) and isinstance(source, (list, tuple, set, frozenset)):
-        if len(rendered) == len(source):
-            rendered = [
-                _order_model_sets(raw, item) for raw, item in zip(source, rendered, strict=True)
-            ]
-        if isinstance(source, (set, frozenset)):
-            return sorted(rendered, key=_encode)
-    return rendered
+        for item in value.values():
+            _validate_model_output(item)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        for item in value:
+            _validate_model_output(item)
 
 
 def _canonical(value: Any) -> Any:
@@ -69,7 +74,8 @@ def _canonical(value: Any) -> Any:
             items.sort(key=_encode)
         return items
     if hasattr(value, "model_dump"):
-        return _order_model_sets(value, _default_json(value))
+        _validate_model_output(value)
+        return _default_json(value)
     return _canonical(_default_json(value))
 
 
@@ -138,11 +144,15 @@ def _run_case(agent: Agent, case: _Case, line: int) -> dict[str, Any]:
 
     tools = [call.name for step in run.steps for call in step.tool_calls]
     checks = {}
+    diagnostics = {}
     if case.expected_tools is not None:
         checks["tools"] = tools == case.expected_tools
     if case.expected_output_json is not None:
         try:
             checks["output"] = _json(run.output) == case.expected_output_json
+        except _UnorderedModelOutput:
+            checks["output"] = False
+            diagnostics["hint"] = _UnorderedModelOutput.hint
         except (Exception, SystemExit, asyncio.CancelledError):
             # A fixture's custom serializer can fail even after a successful run.
             checks["output"] = False
@@ -155,6 +165,7 @@ def _run_case(agent: Agent, case: _Case, line: int) -> dict[str, Any]:
         "tools": tools,
         "tool_errors": tool_errors,
         "checks": checks,
+        **diagnostics,
         "passed": run.status == "completed" and not tool_errors and all(checks.values()),
     }
 

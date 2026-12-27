@@ -165,6 +165,9 @@ def _redirect_eval_output(stack: ExitStack) -> None:
         if sink.fileno() != 2:  # stdin may also have been closed
             os.dup2(sink.fileno(), 2)
             stack.callback(os.close, 2)
+        else:
+            # Unlike dup2, open creates a non-inheritable descriptor.
+            os.set_inheritable(2, True)
         stack.enter_context(redirect_stderr(sink))
 
     # Child processes inherit fd 1 independently of Python's sys.stdout.
