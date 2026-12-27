@@ -153,8 +153,9 @@ def _cmd_tools(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
+    import asyncio
     import math
-    from contextlib import redirect_stdout
+    from contextlib import ExitStack, redirect_stdout
 
     from ._eval import run_eval
     from .exceptions import ConfigurationError
@@ -165,11 +166,19 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         print("--timeout must be a positive finite number", file=sys.stderr)
         return 2
-    # Keep stdout machine-readable even if the fixture or a tool prints.
-    with redirect_stdout(sys.stderr):
+    # Reserve stdout for the report. Child processes inherit fd 1, independently
+    # of Python's sys.stdout. Flush buffered writes on both sides of the swap.
+    with ExitStack() as stack:
+        sys.stdout.flush()
+        saved_stdout = os.dup(1)
+        stack.callback(os.close, saved_stdout)
+        os.dup2(2, 1)
+        stack.callback(os.dup2, saved_stdout, 1)
+        stack.callback(sys.stdout.flush)
+        stack.enter_context(redirect_stdout(sys.stderr))
         try:
             factory = _load_app(args.fixture)
-        except (Exception, SystemExit) as exc:
+        except (Exception, SystemExit, asyncio.CancelledError) as exc:
             print(
                 f"slowfw eval: check fixture {args.fixture!r} ({type(exc).__name__})",
                 file=sys.stderr,

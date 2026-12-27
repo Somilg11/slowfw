@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
+import sys
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakValueDictionary
@@ -16,16 +17,40 @@ from .exceptions import ConfigurationError
 from .response import _default_json
 
 
+def _encode(value: Any) -> str:
+    # Ignore object key order without treating JSON true and 1 as equal.
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
 def _canonical(value: Any) -> Any:
-    # The encoder also calls this for sets nested inside dataclass fields.
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    if isinstance(value, dict):
+        # Coercion can produce mixed key types. Convert to JSON names before sorting.
+        result = {}
+        for key, item in value.items():
+            if key is not None and not isinstance(key, (str, int, float)):
+                raise TypeError("unsupported JSON object key")
+            name = key if isinstance(key, str) else _encode(key)
+            if name in result:
+                raise ValueError("duplicate JSON object key after conversion")
+            result[name] = _canonical(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
     if isinstance(value, (set, frozenset)):
-        return sorted(value, key=_json)
-    return _default_json(value)
+        items = [_canonical(item) for item in value]
+        if len(items) > 1:
+            items.sort(key=_encode)
+        return items
+    if hasattr(value, "model_dump"):
+        # Pydantic's JSON mode would turn sets into arbitrarily ordered lists.
+        return _canonical(value.model_dump(mode="python"))
+    return _canonical(_default_json(value))
 
 
 def _json(value: Any) -> str:
-    # Ignore object key order without treating JSON true and 1 as equal.
-    return json.dumps(value, sort_keys=True, allow_nan=False, default=_canonical)
+    return _encode(_canonical(value))
 
 
 @dataclass
@@ -52,17 +77,23 @@ def _parse_case(line: str) -> _Case:
         not isinstance(tools, list) or not all(isinstance(t, str) and t.strip() for t in tools)
     ):
         raise ValueError("'expected_tools' must be a list of tool names")
-    output = _json(data["expected_output"]) if "expected_output" in data else None
+    output = _encode(data["expected_output"]) if "expected_output" in data else None
     return _Case(prompt, tools, output)
 
 
 async def _run_agent(agent: Agent, prompt: str) -> AgentRunResult | SystemExit:
-    # On Python 3.10/3.11 wait_for runs the agent in a child task. Consume its
-    # exit here too, or asyncio can log the exception message during shutdown.
+    # A hook may redact the same step that the agent returns for scoring.
+    hook = agent.on_step
+    if hook is not None:
+        agent.on_step = lambda step: hook(deepcopy(step))
     try:
         return await agent.run(prompt)
     except SystemExit as exc:
+        # On Python 3.10/3.11 wait_for runs the agent in a child task. Consume its
+        # exit here too, or asyncio can log the exception message during shutdown.
         return exc
+    finally:
+        agent.on_step = hook
 
 
 def _run_case(agent: Agent, case: _Case, line: int) -> dict[str, Any]:
@@ -71,7 +102,7 @@ def _run_case(agent: Agent, case: _Case, line: int) -> dict[str, Any]:
         run = asyncio.run(_run_agent(agent, case.prompt))
         if isinstance(run, SystemExit):
             raise run
-    except (Exception, SystemExit) as exc:
+    except (Exception, SystemExit, asyncio.CancelledError) as exc:
         # Fail only this case if a provider or hook raises. Keep prompts out of the report.
         return {
             "line": line,
@@ -90,8 +121,8 @@ def _run_case(agent: Agent, case: _Case, line: int) -> dict[str, Any]:
     if case.expected_output_json is not None:
         try:
             checks["output"] = _json(run.output) == case.expected_output_json
-        except (TypeError, ValueError, RecursionError):
-            # Non-finite numbers can survive parsing but cannot represent a JSON answer.
+        except (Exception, SystemExit, asyncio.CancelledError):
+            # A fixture's custom serializer can fail even after a successful run.
             checks["output"] = False
 
     # The agent can finish with a final answer even after a failed tool invocation.
@@ -137,7 +168,7 @@ def run_eval(
     for number, case in _load_cases(dataset):
         try:
             agent = factory()
-        except (Exception, SystemExit) as exc:
+        except (Exception, SystemExit, asyncio.CancelledError) as exc:
             raise ConfigurationError(
                 f"{dataset}:{number}: check the agent factory ({type(exc).__name__})"
             ) from None
@@ -151,7 +182,13 @@ def run_eval(
         seen[id(agent.provider)] = agent.provider
         if agent.timeout_seconds is None:
             agent.timeout_seconds = timeout
-        if not math.isfinite(agent.timeout_seconds) or agent.timeout_seconds <= 0:
+        limit = agent.timeout_seconds
+        # Compare before float conversion so even oversized integers are diagnosed.
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, (int, float))
+            or not 0 < limit <= sys.float_info.max
+        ):
             raise ConfigurationError(
                 f"{dataset}:{number}: set timeout_seconds to a positive finite number"
             )

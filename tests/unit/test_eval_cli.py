@@ -15,6 +15,7 @@ import pytest
 
 from slowfw import Agent, LLMProvider, LLMResponse, MockLLMProvider, Tool, ToolCall
 from slowfw.__main__ import main
+from slowfw._eval import _json
 
 
 @dataclass
@@ -155,6 +156,41 @@ def test_failed_runs_cannot_pass_even_when_expectations_match(run_eval):
     assert ok["passed"]
 
 
+def test_hook_cannot_hide_tool_errors_or_rename_calls(run_eval, monkeypatch):
+    seen = []
+
+    async def scrub(step):
+        if step.tool_calls:
+            seen.append(step.tool_calls[0].name)
+            step.tool_calls[0].name = "redacted"
+            step.tool_results.clear()
+
+    agent = make_fallible_agent()
+    agent.on_step = scrub
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    code, captured = run_eval('{"prompt":"unknown","expected_output":{"score":1}}')
+    result = json.loads(captured.out)["results"][0]
+    assert code == 1 and not result["passed"]
+    assert result["status"] == "completed" and result["checks"]["output"]
+    assert result["tools"] == result["tool_errors"] == seen == ["missing"]
+    assert agent.on_step is scrub
+
+
+def test_cancelled_hook_fails_only_its_case(run_eval, monkeypatch):
+    def cancel(step):
+        raise asyncio.CancelledError("secret_password")
+
+    first, second = make_agent(), make_agent()
+    first.on_step = cancel
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", Mock(side_effect=[first, second]))
+    code, captured = run_eval('{"prompt":"A","expected_tools":["lookup"]}\n' * 2)
+    assert code == 1 and captured.err == ""
+    failed, passed = json.loads(captured.out)["results"]
+    assert failed["error"] == "CancelledError" and not failed["passed"]
+    assert passed["passed"] and "secret_password" not in captured.out
+    assert first.on_step is cancel
+
+
 def make_null_agent() -> Agent:
     return Agent(provider=MockLLMProvider(["null"]), output_type=type(None))
 
@@ -226,7 +262,10 @@ def test_invalid_fixture(run_eval, fixture, message):
     assert message in captured.err
 
 
-@pytest.mark.parametrize("error", [SystemExit(0), RuntimeError("secret_password")])
+@pytest.mark.parametrize(
+    "error",
+    [SystemExit(0), RuntimeError("secret_password"), asyncio.CancelledError("secret_password")],
+)
 def test_factory_failures_are_sanitized(run_eval, monkeypatch, error):
     monkeypatch.setattr(sys.modules[__name__], "make_agent", Mock(side_effect=error))
     code, captured = run_eval('{"prompt":"A","expected_tools":[]}')
@@ -237,9 +276,14 @@ def test_factory_failures_are_sanitized(run_eval, monkeypatch, error):
     assert "secret_password" not in captured.err
 
 
-@pytest.mark.parametrize("error", [SystemExit(0), RuntimeError("secret_password")])
+@pytest.mark.parametrize(
+    "error",
+    [SystemExit(0), RuntimeError("secret_password"), asyncio.CancelledError("secret_password")],
+)
 def test_import_failure_is_sanitized(run_eval, tmp_path, error):
-    (tmp_path / "broken_fixture.py").write_text(f"raise {error!r}")
+    (tmp_path / "broken_fixture.py").write_text(
+        f"from asyncio import CancelledError\nraise {error!r}"
+    )
     sys.path.insert(0, str(tmp_path))
     code, captured = run_eval('{"prompt":"A","expected_tools":[]}', fixture="broken_fixture:make")
     assert code == 2
@@ -253,6 +297,31 @@ def eval_command(monkeypatch):
     src = Path(__file__).resolve().parents[2] / "src"
     monkeypatch.setenv("PYTHONPATH", str(src), prepend=os.pathsep)
     return [sys.executable, "-m", "slowfw", "eval"]
+
+
+def test_fixture_and_child_process_output_stay_off_stdout(tmp_path, eval_command):
+    (tmp_path / "fixture.py").write_text(
+        """import os, subprocess, sys
+from slowfw import Agent, MockLLMProvider
+
+os.write(1, b'import log\\n')
+def make():
+    subprocess.run([sys.executable, "-c", "print('child log')"], check=True)
+    sys.__stdout__.write("buffered log\\n")
+    return Agent(provider=MockLLMProvider(["ok"]))
+"""
+    )
+    (tmp_path / "cases.jsonl").write_text('{"prompt":"A","expected_output":"ok"}')
+    proc = subprocess.run(
+        [*eval_command, "fixture:make", "cases.jsonl"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["passed"] == 1
+    assert proc.stderr.splitlines() == ["import log", "child log", "buffered log"]
 
 
 def test_exit_in_agent_run_is_a_failed_case(run_eval, monkeypatch):
@@ -353,6 +422,51 @@ def test_nested_sets_have_stable_order(run_eval, monkeypatch, values):
     assert json.loads(captured.out)["passed"] == 1
 
 
+@dataclass
+class Counts:
+    values: dict[int | str, int]
+
+
+def test_mixed_keys_match_json_object_names(run_eval, monkeypatch):
+    agent = Agent(provider=MockLLMProvider(['{"values":{"1":1,"a":2}}']), output_type=Counts)
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    code, captured = run_eval('{"prompt":"A","expected_output":{"values":{"a":2,"1":1}}}')
+    assert code == 0
+    assert json.loads(captured.out)["passed"] == 1
+
+
+def test_json_key_conversion_preserves_distinct_names():
+    assert json.loads(_json({True: 1, "1": 2, None: 3})) == {"true": 1, "1": 2, "null": 3}
+    with pytest.raises(ValueError):
+        _json({1: "first", "1": "second"})
+    with pytest.raises(TypeError):
+        _json({(1, 2): "unsupported"})
+
+
+def test_nested_frozensets_convert_each_element_once():
+    item = Mock()
+    item.model_dump.return_value = "value"
+    value, expected = item, "value"
+    for _ in range(10):
+        value, expected = frozenset([value]), [expected]
+    assert json.loads(_json(value)) == expected
+    item.model_dump.assert_called_once()
+
+
+def test_model_sets_are_sorted_before_they_become_arrays(run_eval, monkeypatch):
+    pydantic = pytest.importorskip("pydantic")
+
+    class Scores(pydantic.BaseModel):
+        values: set[int]
+
+    agent = Agent(provider=MockLLMProvider(['{"values":[2,10]}']), output_type=Scores)
+    monkeypatch.setattr(sys.modules[__name__], "make_agent", lambda: agent)
+    # Sort by JSON encoding, so "10" comes before "2".
+    code, captured = run_eval('{"prompt":"A","expected_output":{"values":[10,2]}}')
+    assert code == 0
+    assert json.loads(captured.out)["passed"] == 1
+
+
 def test_recursion_limit_in_dataset(run_eval, monkeypatch):
     monkeypatch.setattr("slowfw._eval.json.loads", Mock(side_effect=RecursionError))
     code, captured = run_eval('{"prompt":"A","expected_tools":[]}')
@@ -367,6 +481,13 @@ def test_recursion_limit_in_output(run_eval, monkeypatch):
     assert json.loads(captured.out)["results"][0]["checks"] == {"output": False}
 
 
+def test_serializer_exit_cannot_skip_the_report(run_eval, monkeypatch):
+    monkeypatch.setattr("slowfw._eval._default_json", Mock(side_effect=SystemExit(0)))
+    code, captured = run_eval('{"prompt":"A","expected_output":{}}')
+    assert code == 1
+    assert not json.loads(captured.out)["results"][0]["passed"]
+
+
 def test_invalid_later_case_prevents_all_execution(run_eval, monkeypatch):
     factory = Mock(side_effect=make_agent)
     monkeypatch.setattr(sys.modules[__name__], "make_agent", factory)
@@ -376,7 +497,9 @@ def test_invalid_later_case_prevents_all_execution(run_eval, monkeypatch):
     factory.assert_not_called()
 
 
-@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "timeout", [0, -1, float("nan"), float("inf"), True, "30", pytest.param(10**400, id="overflow")]
+)
 def test_rejects_invalid_timeout(run_eval, monkeypatch, timeout):
     agent = make_agent()
     agent.timeout_seconds = timeout
