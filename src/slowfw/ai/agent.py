@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import threading
 import time
@@ -172,6 +173,7 @@ class Agent:
         max_tokens: int | None = None,
         max_output_retries: int = 2,
         timeout_seconds: float | None = None,
+        stream_deadline_seconds: float | None = None,
         temperature: float | None = None,
         detect_loops: bool = True,
         approval_hook: ApprovalHook | None = None,
@@ -188,6 +190,7 @@ class Agent:
         self.max_tokens = max_tokens
         self.max_output_retries = max_output_retries
         self.timeout_seconds = timeout_seconds
+        self.stream_deadline_seconds = stream_deadline_seconds
         self.temperature = temperature
         self.detect_loops = detect_loops
         self.approval_hook = approval_hook
@@ -257,6 +260,120 @@ class Agent:
             response_format=response_format,
         )
 
+    async def _stream_provider(
+        self,
+        messages: list[Message],
+        tool_schemas: list[dict[str, t.Any]],
+        response_format: dict[str, t.Any] | None,
+        emit: t.Callable[[AgentEvent], t.Awaitable[None]] | None = None,
+        run_id: str = "",
+        step_num: int = 0,
+    ) -> LLMResponse:
+        """Stream provider chunks, emitting text_delta events, return full response."""
+
+        deadline_at: float | None = None
+        if self.stream_deadline_seconds is not None:
+            deadline_at = time.monotonic() + self.stream_deadline_seconds
+
+        def _remaining() -> float | None:
+            if deadline_at is None:
+                return None
+            return deadline_at - time.monotonic()
+
+        async def _await_with_deadline(awaitable: t.Awaitable[t.Any]) -> t.Any:
+            # asyncio.wait_for works on Python 3.10 (asyncio.timeout is 3.11+).
+            remaining = _remaining()
+            if remaining is None:
+                return await awaitable
+            return await asyncio.wait_for(awaitable, timeout=max(0.0, remaining))
+
+        astream = getattr(self.provider, "astream", None)
+        stream: t.Any = None
+        if astream is not None and (
+            inspect.isasyncgenfunction(astream) or is_async_callable(astream)
+        ):
+            try:
+                stream = astream(
+                    messages,
+                    tools=tool_schemas,
+                    temperature=self.temperature,
+                    response_format=response_format,
+                )
+                if inspect.isawaitable(stream):
+                    stream = await _await_with_deadline(stream)
+            except (asyncio.TimeoutError, TimeoutError):
+                if deadline_at is not None and time.monotonic() >= deadline_at:
+                    return LLMResponse(content="", finish_reason="timeout", usage=Usage())
+                raise
+        if stream is None or not hasattr(stream, "__aiter__"):
+            # Fallback to complete, obeying the configured stream deadline.
+            try:
+                resp = await _await_with_deadline(
+                    self._call_provider(messages, tool_schemas, response_format)
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                if deadline_at is not None and time.monotonic() >= deadline_at:
+                    return LLMResponse(content="", finish_reason="timeout", usage=Usage())
+                raise
+            if emit is not None:
+                await emit(
+                    AgentEvent(
+                        event="text_delta",
+                        data={"run_id": run_id, "step": step_num, "delta": resp.content},
+                    )
+                )
+            return resp
+
+        content_parts: list[str] = []
+        tool_calls: list[t.Any] = []
+        finish_reason: str | None = None
+        usage: t.Any = None
+        try:
+            while True:
+                remaining = _remaining()
+                if remaining is not None and remaining <= 0:
+                    raise asyncio.TimeoutError()
+                try:
+                    if remaining is None:
+                        chunk = await stream.__anext__()
+                    else:
+                        chunk = await asyncio.wait_for(stream.__anext__(), timeout=remaining)
+                except StopAsyncIteration:
+                    break
+                if chunk.delta:
+                    content_parts.append(chunk.delta)
+                    if emit is not None:
+                        await emit(
+                            AgentEvent(
+                                event="text_delta",
+                                data={
+                                    "run_id": run_id,
+                                    "step": step_num,
+                                    "delta": chunk.delta,
+                                },
+                            )
+                        )
+                if chunk.tool_calls:
+                    tool_calls.extend(chunk.tool_calls)
+                if chunk.finish_reason:
+                    finish_reason = chunk.finish_reason
+                if chunk.usage is not None:
+                    usage = chunk.usage
+        except (asyncio.TimeoutError, TimeoutError):
+            if deadline_at is None or time.monotonic() < deadline_at:
+                # A provider-raised TimeoutError before the deadline is a
+                # provider failure, not our stream-deadline expiry.
+                raise
+            finish_reason = "timeout"
+
+        full_content = "".join(content_parts)
+        return LLMResponse(
+            content=full_content,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason or "stop",
+            usage=usage if usage is not None else Usage(),
+        )
+
     def _save_memory(self, session_id: str | None, messages: list[Message]) -> None:
         if session_id and self.memory is not None:
             # Do not persist the system prompt repeatedly across turns.
@@ -295,7 +412,9 @@ class Agent:
 
         for step_num in range(1, self.max_steps + 1):
             step_start = time.perf_counter()
-            llm_resp = await self._call_provider(messages, tool_schemas, response_format)
+            llm_resp = await self._stream_provider(
+                messages, tool_schemas, response_format, emit=emit, run_id=run_id, step_num=step_num
+            )
             try:
                 budget.record(llm_resp.usage)
             except LLMProviderError as exc:
@@ -313,6 +432,25 @@ class Agent:
                     error=str(exc),
                 )
                 await _emit("error", {"run_id": run_id, "status": result.status, "error": str(exc)})
+                return result
+
+            if llm_resp.finish_reason == "timeout":
+                duration_ms = round((time.perf_counter() - started) * 1000, 2)
+                result = AgentRunResult(
+                    run_id=run_id,
+                    output=None,
+                    raw_text=llm_resp.content,
+                    status="timeout",
+                    steps=steps,
+                    messages=messages,
+                    usage=budget.used,
+                    session_id=session_id,
+                    duration_ms=duration_ms,
+                    error=(f"Stream deadline exceeded after {self.stream_deadline_seconds}s"),
+                )
+                await _emit(
+                    "error", {"run_id": run_id, "status": result.status, "error": result.error}
+                )
                 return result
 
             messages.append(llm_resp.to_message())

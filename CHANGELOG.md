@@ -134,6 +134,7 @@ Three defects surfaced while doing it, none caused by the rename:
   handlers through the raw ASGI protocol. It compares both frameworks' output
   byte for byte before timing anything, and refuses to print numbers if they
   disagree.
+- `Agent.stream_deadline_seconds` to cap streaming provider reads.
 - Python 3.14 is now tested in CI and declared in the package metadata.
 
 - `Annotated[T, Query(...)]` and friends. The marker lives in the type, so a
