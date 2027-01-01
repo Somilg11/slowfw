@@ -44,6 +44,7 @@ asgi = ["uvicorn[standard]>=0.30"]
 wsgi = ["gunicorn>=22.0"]
 templates = ["jinja2>=3.1"]
 pydantic = ["pydantic>=2.7"]
+redis = ["redis>=5.0"]
 all = ["uvicorn[standard]>=0.30", "gunicorn>=22.0", "jinja2>=3.1", "pydantic>=2.7"]
 docs = ["mkdocs-material>=9.5"]
 dev = [

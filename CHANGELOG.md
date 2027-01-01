@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `RedisRateLimitStore` is now a public export of `slowfw.middleware`. It uses the optional `slowfw[redis]` extra, and rate-limit stores can add an optional async `ahit` method so ASGI requests run Redis I/O off the event loop.
+
 ### Changed
 
 - Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.

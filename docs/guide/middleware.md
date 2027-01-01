@@ -299,3 +299,21 @@ Rules worth knowing:
 | You need to run before routing | You need to know which route matched |
 
 Compression is middleware. A response envelope is an interceptor.
+
+## Redis-backed rate limiting
+
+For multi-process deployments, install `slowfw[redis]` and pass a `RedisRateLimitStore`:
+
+```python
+from slowfw.middleware import RateLimitMiddleware, RedisRateLimitStore
+
+app.use(
+    RateLimitMiddleware(
+        limit=100,
+        window=60.0,
+        store=RedisRateLimitStore("redis://localhost:6379/0", timeout=1.0),
+    )
+)
+```
+
+Each key is scoped to its window, stored entries are bounded to `limit + 1`, and Redis connection/socket timeouts are finite. If Redis is unavailable, the store logs a warning and allows the request instead of failing with HTTP 500.

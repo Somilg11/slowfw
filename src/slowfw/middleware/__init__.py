@@ -14,6 +14,7 @@ from .errors import ErrorMiddleware, ExceptionHandlers
 from .logging import AccessLogMiddleware, RequestIDMiddleware
 from .proxy import ProxyHeadersMiddleware
 from .ratelimit import MemoryRateLimitStore, RateLimitMiddleware, RateLimitStore
+from .redis_ratelimit import RedisRateLimitStore
 from .security import SecurityHeadersMiddleware, TrustedHostMiddleware
 from .session import Session, SessionMiddleware
 from .timeout import TimeoutMiddleware
@@ -31,6 +32,7 @@ __all__ = [
     "ProxyHeadersMiddleware",
     "RateLimitMiddleware",
     "RateLimitStore",
+    "RedisRateLimitStore",
     "RequestIDMiddleware",
     "SecurityHeadersMiddleware",
     "Session",

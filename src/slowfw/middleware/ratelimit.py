@@ -12,7 +12,6 @@ import threading
 import time
 import typing as t
 
-from ..decorators import never_suspends
 from ..exceptions import TooManyRequests
 from ..request import Request
 from ..response import Response
@@ -62,7 +61,6 @@ class MemoryRateLimitStore:
                 del self._hits[key]
 
 
-@never_suspends
 class RateLimitMiddleware:
     """Reject callers that exceed ``limit`` requests per ``window`` seconds."""
 
@@ -79,6 +77,11 @@ class RateLimitMiddleware:
         self.limit = limit
         self.window = window
         self.store = store or MemoryRateLimitStore()
+        # Only a store without an async ``ahit`` lets this middleware stay on the
+        # fully synchronous WSGI fast path.  A store with ``ahit`` (e.g. Redis)
+        # needs an event loop, so the plan must be async.  Set this through
+        # ``__dict__`` so the attribute name is not name-mangled.
+        self.__dict__["__slowfw_never_suspends__"] = getattr(self.store, "ahit", None) is None
         #: Defaults to the client IP.  Override to bucket by API key or user.
         self.key = key or (lambda request: request.ip or "anonymous")
         self.skip = skip
@@ -88,7 +91,11 @@ class RateLimitMiddleware:
         if self.skip is not None and self.skip(request):
             return await call_next()
 
-        count, reset_in = self.store.hit(self.key(request), self.limit, self.window)
+        hit_method = getattr(self.store, "ahit", None)
+        if hit_method is not None:
+            count, reset_in = await hit_method(self.key(request), self.limit, self.window)
+        else:
+            count, reset_in = self.store.hit(self.key(request), self.limit, self.window)
         remaining = max(0, self.limit - count)
 
         if self.headers:
