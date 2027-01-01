@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SQLiteMemoryStore` (stdlib `sqlite3`) persistent `MemoryStore` with session isolation, retention, and safe concurrent access.
+
 ### Changed
 
 - Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.

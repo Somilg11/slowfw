@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from ..concurrency import is_async_callable, maybe_await, run_coroutine_sync
 from ..di import Container
-from ..exceptions import ValidationError
+from ..exceptions import SlowAPIError, ValidationError
 from ..response import _default_json
 from ..sse import EventSourceResponse, SSEEvent
 from .providers import (
@@ -45,6 +45,7 @@ __all__ = [
     "AgentRunResult",
     "AgentStep",
     "InMemoryStore",
+    "MemoryConflictError",
     "MemoryStore",
 ]
 
@@ -54,8 +55,18 @@ class MemoryStore(t.Protocol):
     """Persistence contract for multi-turn agent conversation history."""
 
     def load(self, session_id: str) -> list[Message]: ...
-    def save(self, session_id: str, messages: t.Sequence[Message]) -> None: ...
+    def save(
+        self,
+        session_id: str,
+        messages: t.Sequence[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None: ...
     def clear(self, session_id: str) -> None: ...
+
+
+class MemoryConflictError(SlowAPIError):
+    """Raised when a conditional memory save detects a concurrent update."""
 
 
 class InMemoryStore:
@@ -71,9 +82,19 @@ class InMemoryStore:
         with self._lock:
             return list(self._sessions.get(session_id, ()))
 
-    def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
+    def save(
+        self,
+        session_id: str,
+        messages: t.Sequence[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         with self._lock:
-            if session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
+            if (
+                self.max_sessions > 0
+                and session_id not in self._sessions
+                and len(self._sessions) >= self.max_sessions
+            ):
                 oldest = next(iter(self._sessions))
                 del self._sessions[oldest]
             trimmed = (
@@ -203,13 +224,14 @@ class Agent:
         *,
         session_id: str | None,
         history: t.Sequence[Message] | None,
+        history_loaded: bool = False,
     ) -> list[Message]:
         messages: list[Message] = []
         if self.instructions:
             messages.append(Message(role="system", content=self.instructions))
-        if history:
+        if history is not None:
             messages.extend(history)
-        elif session_id and self.memory is not None:
+        elif not history_loaded and session_id and self.memory is not None:
             messages.extend(self.memory.load(session_id))
         messages.append(Message(role="user", content=prompt))
         return messages
@@ -257,11 +279,50 @@ class Agent:
             response_format=response_format,
         )
 
-    def _save_memory(self, session_id: str | None, messages: list[Message]) -> None:
+    def _save_memory(
+        self,
+        session_id: str | None,
+        messages: list[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         if session_id and self.memory is not None:
             # Do not persist the system prompt repeatedly across turns.
             non_system = [m for m in messages if m.role != "system"]
-            self.memory.save(session_id, non_system)
+            if expected_generation is not None:
+                self.memory.save(session_id, non_system, expected_generation=expected_generation)
+            else:
+                self.memory.save(session_id, non_system)
+
+    async def clear_session(self, session_id: str) -> None:
+        """Clear persisted history for ``session_id``.
+
+        Offloaded to a worker thread for stores that declare themselves
+        offload-safe, mirroring :meth:`_save_memory`.
+        """
+        if self.memory is None:
+            return
+        if getattr(self.memory, "offload_safe", False):
+            from ..concurrency import run_in_threadpool
+
+            task = asyncio.create_task(run_in_threadpool(self.memory.clear, session_id))
+            cancelled: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if task.cancelled():
+                        raise
+                    cancelled = exc
+                except Exception:
+                    break  # The worker failed; its error is handled below.
+            if cancelled is not None:
+                if not task.cancelled():
+                    task.exception()  # Mark any worker error as retrieved.
+                raise cancelled
+            task.result()
+        else:
+            self.memory.clear(session_id)
 
     async def _execute_loop(
         self,
@@ -275,7 +336,49 @@ class Agent:
     ) -> AgentRunResult:
         run_id = uuid.uuid4().hex
         started = time.perf_counter()
-        messages = self._build_initial_messages(prompt, session_id=session_id, history=history)
+        loaded_generation: int | None = None
+        history_loaded = False
+        if session_id and self.memory is not None:
+            loader = getattr(self.memory, "load_with_generation", None)
+            offload_safe = getattr(self.memory, "offload_safe", False)
+            if history is None:
+                if callable(loader):
+                    if offload_safe:
+                        from ..concurrency import run_in_threadpool
+
+                        loaded_history, loaded_generation = await run_in_threadpool(
+                            loader, session_id
+                        )
+                    else:
+                        loaded_history, loaded_generation = loader(session_id)
+                    history = loaded_history
+                    history_loaded = True
+                elif offload_safe:
+                    from ..concurrency import run_in_threadpool
+
+                    history = await run_in_threadpool(self.memory.load, session_id)
+                    history_loaded = True
+            elif callable(loader):
+                generation_reader = getattr(self.memory, "generation", None)
+                if callable(generation_reader):
+                    if offload_safe:
+                        from ..concurrency import run_in_threadpool
+
+                        loaded_generation = await run_in_threadpool(generation_reader, session_id)
+                    else:
+                        loaded_generation = generation_reader(session_id)
+                elif offload_safe:
+                    from ..concurrency import run_in_threadpool
+
+                    _, loaded_generation = await run_in_threadpool(loader, session_id)
+                else:
+                    _, loaded_generation = loader(session_id)
+        messages = self._build_initial_messages(
+            prompt,
+            session_id=session_id,
+            history=history,
+            history_loaded=history_loaded,
+        )
         tool_schemas = self.registry.to_openai_schemas()
         response_format = self._response_format()
         budget = TokenBudget(max_total_tokens=self.max_tokens)
@@ -483,7 +586,34 @@ class Agent:
                     )
                     return result
 
-            self._save_memory(session_id, messages)
+            # Persist. Legacy stores (e.g. InMemoryStore) must stay on the
+            # event-loop thread to preserve affinity with load(); only
+            # offload-safe stores (e.g. SQLiteMemoryStore) run in a worker so
+            # blocking SQLite I/O cannot stall other tasks.
+            if session_id and self.memory is not None:
+                try:
+                    if getattr(self.memory, "offload_safe", False):
+                        from ..concurrency import run_in_threadpool
+
+                        await run_in_threadpool(
+                            self._save_memory,
+                            session_id,
+                            messages,
+                            expected_generation=loaded_generation,
+                        )
+                    else:
+                        self._save_memory(
+                            session_id,
+                            messages,
+                            expected_generation=loaded_generation,
+                        )
+                except MemoryConflictError as exc:
+                    # Scope suppression to the stream that actually received
+                    # the error so an outer stream can still emit its own.
+                    if emit is not None:
+                        exc._slowfw_emit = emit
+                    await _emit("error", {"run_id": run_id, "status": "error", "error": str(exc)})
+                    raise
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             result = AgentRunResult(
                 run_id=run_id,
@@ -546,6 +676,10 @@ class Agent:
                 )
         return await coro
 
+    def clear_session_sync(self, session_id: str) -> None:
+        """Synchronous wrapper for :meth:`clear_session` (WSGI / script callers)."""
+        return run_coroutine_sync(self.clear_session(session_id))
+
     def run_sync(
         self,
         prompt: str,
@@ -592,9 +726,10 @@ class Agent:
                     emit=emit,
                 )
             except Exception as exc:
-                await queue.put(
-                    AgentEvent(event="error", data={"error": f"{type(exc).__name__}: {exc}"})
-                )
+                if getattr(exc, "_slowfw_emit", None) is not emit:
+                    await queue.put(
+                        AgentEvent(event="error", data={"error": f"{type(exc).__name__}: {exc}"})
+                    )
             finally:
                 await queue.put(None)
 

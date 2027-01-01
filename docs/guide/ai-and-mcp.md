@@ -267,7 +267,7 @@ troubleshooting.
 - Duplicate tool-call loop detection (`detect_loops=True`)
 - Human-in-the-loop approval hooks for `require_approval=True` tools
 - Structured outputs (`output_type=MyDataclass`) with automatic retry feedback
-- Session memory via `MemoryStore` / `InMemoryStore`
+- Session memory via `MemoryStore` / `InMemoryStore` / `SQLiteMemoryStore`
 - Multi-agent composition via `agent.as_tool()`
 - Zero-dependency `OpenAICompatibleProvider` (OpenAI, Ollama, vLLM, LiteLLM,
   Groq, etc.) and deterministic `MockLLMProvider`
@@ -284,3 +284,32 @@ This registers:
 - `POST /agents/support` — runs the agent and returns JSON
 - `POST /agents/support/stream` — streams `AgentEvent` frames over SSE
 - `GET /llms.txt` — markdown summary of HTTP routes and MCP capabilities
+
+### SQLite memory store
+
+`SQLiteMemoryStore` is a persistent `MemoryStore` that uses only the standard
+library `sqlite3` module. Pass a file path to persist conversations across
+restarts. The default `":memory:"` path does **not** persist across reopen.
+
+```python
+from slowfw.ai import Agent, SQLiteMemoryStore
+
+memory = SQLiteMemoryStore("conversations.db", max_messages=100, max_sessions=10_000)
+agent = Agent(provider=provider, memory=memory)
+
+result = agent.run_sync("Remember my name is Ada.", session_id="user-1")
+
+# Call close() before deleting the database file or when shutting down.
+memory.close()
+```
+
+- Sessions are isolated by `session_id` and evicted oldest-first when
+  `max_sessions` is exceeded.
+- `max_messages` caps retained history. Trimming drops orphaned tool results
+  and keeps a pending assistant tool call.
+- Database files are created and kept with owner-only (`0600`) permissions.
+- Use `generation(session_id)` and `save(..., expected_generation=gen)` for
+  optimistic concurrency. A stale value raises `MemoryConflictError`.
+- `Agent` uses `load_with_generation()` when it loads history (or `generation()`
+  when you supply `history`), so concurrent turns on the same session raise
+  `MemoryConflictError` instead of losing history.
