@@ -203,3 +203,101 @@ pytest tests/unit -q                        # fast unit tests
 pytest -k "wsgi"                            # one protocol
 pytest --cov --cov-report=term-missing      # coverage
 ```
+
+## Testing agents without API keys
+
+Use `MockLLMProvider` to script deterministic responses without network calls:
+
+```python
+from slowfw.ai.agent import Agent
+from slowfw.ai.providers import MockLLMProvider, LLMResponse
+from slowfw.ai.agent import ToolCall
+
+# Scripted tool call then final answer
+provider = MockLLMProvider(responses=[
+    LLMResponse(
+        content="",
+        tool_calls=[ToolCall(id="c1", name="get_temp", arguments={"city": "Paris"})],
+    ),
+    LLMResponse(content="It is 21C in Paris"),
+])
+
+def get_temp(city: str) -> dict:
+    """Return temperature for city."""
+    return {"city": city, "temp_c": 21}
+
+agent = Agent(
+    name="weather",
+    provider=provider,
+    instructions="Answer weather questions.",
+    tools=[get_temp],
+)
+
+result = agent.run_sync("Weather in Paris?")
+assert result.raw_text == "It is 21C in Paris"
+assert result.status == "completed"
+```
+
+### Typed output assertions
+
+Install the optional Pydantic extra first: `pip install "slowfw[pydantic]"`.
+
+```python
+from pydantic import BaseModel
+
+from slowfw.ai.agent import Agent
+from slowfw.ai.providers import LLMResponse, MockLLMProvider
+
+class WeatherReport(BaseModel):
+    city: str
+    temp_c: int
+
+provider = MockLLMProvider(responses=[
+    LLMResponse(content='{"city": "Paris", "temp_c": 21}'),
+])
+agent = Agent(
+    name="weather",
+    provider=provider,
+    instructions="Answer weather questions.",
+    output_type=WeatherReport,
+)
+result = agent.run_sync("Weather in Paris?")
+assert isinstance(result.output, WeatherReport)
+assert result.output.city == "Paris"
+```
+
+### Denied approval
+
+```python
+from slowfw.ai.agent import Agent
+from slowfw.ai.providers import LLMResponse, MockLLMProvider, ToolCall
+
+provider = MockLLMProvider(responses=[
+    LLMResponse(
+        content="",
+        tool_calls=[ToolCall(id="c1", name="delete_file", arguments={"path": "a.txt"})],
+    ),
+])
+
+def deny_all(tc, tool):
+    return False
+
+agent = Agent(
+    name="assistant",
+    provider=provider,
+    instructions="Help the user.",
+    approval_hook=deny_all,
+)
+
+calls = []
+
+@agent.tool(require_approval=True)
+def delete_file(path: str) -> str:
+    """Delete a file."""
+    calls.append(path)
+    return f"deleted {path}"
+
+result = agent.run_sync("Do something risky")
+assert result.status == "approval_required"
+assert calls == []
+```

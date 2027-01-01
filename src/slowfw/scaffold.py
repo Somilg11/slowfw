@@ -88,6 +88,7 @@ CMD ["python", "-m", "slowfw", "run", "main:app", "--host", "0.0.0.0", "--port",
 
 _REQUIREMENTS = """slowfw
 uvicorn[standard]>=0.30
+pytest>=8.0
 """
 
 _ENV = """# Copy to .env and fill in. Never commit the real file.
@@ -131,6 +132,11 @@ app.use(SecurityHeadersMiddleware(), CORSMiddleware(allow_origins=["*"]))
 @app.get("/health", tags=["ops"])
 def health() -> dict:
     return {"status": "ok", "version": app.version}
+
+
+@app.get("/hello/{name}", tags=["demo"])
+def hello(name: str, excited: bool = False) -> dict:
+    return {"message": f"Hello, {name}" + ("!" if excited else ".")}
 
 
 @app.tool()
@@ -205,6 +211,19 @@ def scaffold(
     if os.path.exists(target) and os.listdir(target) and not force:
         raise SystemExit(f"{target} already exists and is not empty. Pass --force to overwrite.")
 
+    # On forced regeneration, remove scaffold-managed files from other templates.
+    if force and os.path.exists(target):
+        all_paths = {rel for t in TEMPLATES.values() for rel in t}
+        for rel in all_paths:
+            if rel in TEMPLATES[template]:
+                continue
+            stale = os.path.join(target, rel)
+            if os.path.exists(stale):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+
     for relative, content in TEMPLATES[template].items():
         path = os.path.join(target, relative)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -215,5 +234,6 @@ def scaffold(
     print("\nNext:")
     print(f"  cd {name}")
     print("  pip install -r requirements.txt")
+    print("  pytest -q")
     print("  python -m slowfw run main:app --reload")
     return target
