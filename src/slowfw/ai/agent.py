@@ -20,6 +20,7 @@ import threading
 import time
 import typing as t
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from ..concurrency import is_async_callable, maybe_await, run_coroutine_sync
@@ -47,6 +48,14 @@ __all__ = [
     "InMemoryStore",
     "MemoryStore",
 ]
+
+
+class InvalidToolArguments(TypeError):
+    """A scripted tool call has arguments that cannot be encoded as JSON."""
+
+
+class StepCopyError(TypeError):
+    """The step could not be copied safely for an evaluation hook."""
 
 
 @t.runtime_checkable
@@ -192,6 +201,7 @@ class Agent:
         self.detect_loops = detect_loops
         self.approval_hook = approval_hook
         self.on_step = on_step
+        self._isolate_step_hooks = False
 
     def tool(self, **kwargs: t.Any) -> t.Callable[[t.Callable[..., t.Any]], t.Callable[..., t.Any]]:
         """Register a tool directly on this agent."""
@@ -323,7 +333,8 @@ class Agent:
                 usage=llm_resp.usage,
             )
 
-            if llm_resp.tool_calls:
+            has_tool_calls = bool(llm_resp.tool_calls)
+            if has_tool_calls:
                 for tc in llm_resp.tool_calls:
                     total_tool_calls += 1
                     if total_tool_calls > self.max_tool_calls:
@@ -346,7 +357,13 @@ class Agent:
                         )
                         return result
 
-                    sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, default=_default_json)}"
+                    try:
+                        arguments = json.dumps(tc.arguments, sort_keys=True, default=_default_json)
+                    except (TypeError, ValueError, RecursionError) as exc:
+                        if self._isolate_step_hooks:
+                            raise InvalidToolArguments from exc
+                        raise
+                    sig = f"{tc.name}:{arguments}"
                     if self.detect_loops and sig in seen_signatures:
                         tool_res = ToolResult(
                             content=f"Loop detected: tool '{tc.name}' was already called with identical arguments. Provide a final answer or try different arguments.",
@@ -430,18 +447,22 @@ class Agent:
                         },
                     )
 
-                step_record.duration_ms = round((time.perf_counter() - step_start) * 1000, 2)
-                steps.append(step_record)
-                if self.on_step is not None:
-                    await maybe_await(self.on_step(step_record))
+            step_record.duration_ms = round((time.perf_counter() - step_start) * 1000, 2)
+            steps.append(step_record)
+            if self.on_step is not None:
+                # Eval scores the stored step. Protect it even if a hook replaces itself.
+                step = step_record
+                if self._isolate_step_hooks:
+                    try:
+                        step = deepcopy(step_record)
+                    except Exception as exc:
+                        raise StepCopyError from exc
+                await maybe_await(self.on_step(step))
+            if has_tool_calls:
                 await _emit("step", step_record.to_dict())
                 continue
 
             # Final answer candidate.
-            step_record.duration_ms = round((time.perf_counter() - step_start) * 1000, 2)
-            steps.append(step_record)
-            if self.on_step is not None:
-                await maybe_await(self.on_step(step_record))
             if llm_resp.content:
                 await _emit(
                     "token", {"run_id": run_id, "step": step_num, "delta": llm_resp.content}

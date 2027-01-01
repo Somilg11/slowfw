@@ -89,6 +89,80 @@ request; `check` moves the discovery earlier still, to a red build.
 
 Exit code `1` on failure, `0` on success.
 
+## `eval`
+
+Run an agent against a set of prompts and check its tool calls and final
+answers. Try the offline example from the repository root.
+
+```bash
+cd examples/ai-agent-mcp
+slowfw eval eval_agent:make_agent cases.jsonl --threshold 1 --timeout 10
+```
+
+The first argument points to a synchronous, zero-argument factory. Return a
+fresh `Agent` with a new `MockLLMProvider` on each call so one case cannot
+consume another's scripted responses. The runner executes the fixture and its
+tools as Python code. Use trusted, self-contained tools that need neither a
+dependency injection container nor an HTTP request context. The runner rejects
+reused agents and providers.
+
+`--timeout` sets the default timeout in seconds per agent run (30 by default).
+An explicit `Agent(timeout_seconds=...)` takes precedence. Both values must
+be positive and finite. Async cancellation cannot interrupt blocking Python
+code or stop an existing worker thread. Avoid blocking I/O in fixtures and
+set a CI job timeout if you need a hard limit.
+
+The runner validates the entire dataset before calling the factory. Each
+non-blank line of the UTF-8 file contains a JSON object with a non-empty
+`prompt` string and at least one expectation.
+
+```jsonl
+{"prompt":"T-101","expected_tools":["lookup_ticket"],"expected_output":{"ticket_id":"T-101","status":"open"}}
+{"prompt":"Check my ticket","expected_tools":[]}
+```
+
+- `expected_tools` checks the exact sequence of tool names across all steps,
+  including repeats. Use `[]` to require zero calls. Omit the field to skip this check.
+- `expected_output` checks the whole parsed answer as JSON. Object key order
+  is ignored. Array order and JSON representations such as `true` and `1` matter.
+  For a plain text agent, supply a string. For Python sets and frozen sets,
+  supply an array sorted by each element's JSON encoding. If two keys map
+  to the same JSON name, the output check fails.
+
+For Pydantic models, match the model's JSON representation, including custom
+serializers and the formatting of decimals and durations. Use ordered lists
+for collection fields. A serializer can rearrange fields, so the runner
+cannot reliably tell which arrays came from sets. A set or frozen set in a
+model field fails the output check and adds a `hint` to the result.
+Cases that check only tool calls skip output comparison.
+
+A case passes when the run completes, all tools succeed and every specified
+check passes. The command writes one JSON report to stdout. Use `results` to
+locate a failing line and inspect its `status`, tool calls and individual
+`checks`. The report omits raw prompts and answers. Fixture prints and output
+from subprocesses that inherit stdout go to stderr. If the launcher closes
+stderr, the runner discards diagnostics and still writes the report to stdout.
+Native libraries that buffer stdout must flush it before the tool returns
+or write diagnostics to stderr. A delayed flush can corrupt the JSON report.
+Keep sensitive data out of fixture logs.
+
+During evaluation, each `on_step` callback receives a copy so redacting a step cannot
+change the tool names or hide a failure. For `InvalidToolArguments`, check
+that `ToolCall.arguments` contains JSON-compatible values. For `StepCopyError`,
+check that the step, including its tool arguments, supports `deepcopy`.
+The runner skips the hook if copying fails. A failed copy or a cancellation
+from a tool or hook fails only the current case.
+
+Tool history only includes steps returned by the agent. If a provider or hook
+raises an unhandled exception, the report omits partial tool history. A timeout
+can also leave the history empty. If a step exceeds the
+tool-call limit, the report can omit calls from that step.
+
+`pass_rate` is the fraction of cases that pass. The command exits with `0` if
+this rate meets or exceeds `--threshold` (default `1.0`), or `1` if it falls
+below. An invalid fixture, empty or malformed dataset, or threshold outside
+`[0, 1]` gives exit code `2` and a diagnostic on stderr.
+
 ## `openapi`
 
 Dump the generated schema.

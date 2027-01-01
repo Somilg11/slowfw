@@ -7,17 +7,20 @@ Commands:
 ``openapi``   dump the generated schema to stdout or a file
 ``secret``    generate a cryptographically strong ``SECRET_KEY``
 ``new``       scaffold a project that is ready to deploy
+``eval``      run deterministic agent evaluation cases
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib
 import json
 import os
 import secrets
 import sys
 import typing as t
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 
 from ._version import __version__
 
@@ -151,6 +154,66 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _redirect_eval_output(stack: ExitStack) -> None:
+    # Reserve fd 2 before dup(1) can reuse it when the launcher closed stderr.
+    try:
+        os.fstat(2)
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+        sink = stack.enter_context(open(os.devnull, "w"))
+        if sink.fileno() != 2:  # stdin may also have been closed
+            os.dup2(sink.fileno(), 2)
+            stack.callback(os.close, 2)
+        else:
+            # Unlike dup2, open creates a non-inheritable descriptor.
+            os.set_inheritable(2, True)
+        stack.enter_context(redirect_stderr(sink))
+
+    # Child processes inherit fd 1 independently of Python's sys.stdout.
+    # Flush buffered writes on both sides of the swap.
+    sys.stdout.flush()
+    inheritable = os.get_inheritable(1)
+    saved_stdout = os.dup(1)
+    stack.callback(os.close, saved_stdout)
+    os.dup2(2, 1)
+    stack.callback(os.dup2, saved_stdout, 1, inheritable=inheritable)
+    stack.callback(sys.stdout.flush)
+    stack.enter_context(redirect_stdout(sys.stderr))
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    import asyncio
+    import math
+
+    from ._eval import run_eval
+    from .exceptions import ConfigurationError
+
+    with ExitStack() as stack:
+        _redirect_eval_output(stack)
+        if not 0 <= args.threshold <= 1:
+            print("--threshold must be between 0 and 1", file=sys.stderr)
+            return 2
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            print("--timeout must be a positive finite number", file=sys.stderr)
+            return 2
+        try:
+            factory = _load_app(args.fixture)
+        except (Exception, SystemExit, asyncio.CancelledError) as exc:
+            print(
+                f"slowfw eval: check fixture {args.fixture!r} ({type(exc).__name__})",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            report = run_eval(factory, args.dataset, args.threshold, timeout=args.timeout)
+        except (ConfigurationError, OSError, UnicodeError) as exc:
+            print(f"slowfw eval: {exc}", file=sys.stderr)
+            return 2
+    print(json.dumps(report))
+    return 0 if report["pass_rate"] >= args.threshold else 1
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
     """Run an application's MCP server over STDIO or Streamable HTTP."""
     from .mcp import MCPServer
@@ -230,6 +293,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", default="mcp", choices=["mcp", "openai", "anthropic", "gemini"]
     )
     tools_parser.set_defaults(func=_cmd_tools)
+
+    eval_parser = sub.add_parser("eval", help="run deterministic agent evaluation cases")
+    eval_parser.add_argument("fixture", help="zero-argument agent factory, e.g. fixture:make_agent")
+    eval_parser.add_argument("dataset", help="path to a JSONL file of evaluation cases")
+    eval_parser.add_argument(
+        "--threshold", type=float, default=1.0, help="minimum pass rate from 0 to 1 (default: 1)"
+    )
+    eval_parser.add_argument(
+        "--timeout", type=float, default=30.0, help="maximum seconds per case (default: 30)"
+    )
+    eval_parser.set_defaults(func=_cmd_eval)
 
     mcp_parser = sub.add_parser("mcp", help="run an MCP server over stdio or HTTP")
     mcp_parser.add_argument("app")
