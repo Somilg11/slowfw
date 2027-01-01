@@ -163,6 +163,24 @@ app.mount_agent(assistant, path="/agents/assistant")
 app.enable_ai_discovery("/llms.txt")
 '''
 
+_README_AI = """# __PROJECT__
+
+AI agent backend scaffolded with [SlowAPI](https://github.com/Somilg11/slowfw).
+
+## Run
+
+```bash
+pip install -r requirements.txt
+python -m slowfw run main:app --reload
+```
+
+## Test
+
+```bash
+pytest
+```
+"""
+
 TEMPLATES: dict[str, dict[str, str]] = {
     "api": {
         "main.py": _MAIN_API,
@@ -174,6 +192,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
     },
     "ai": {
         "main.py": _MAIN_AI,
+        "README.md": _README_AI,
         "tests/test_main.py": _TEST,
         "requirements.txt": _REQUIREMENTS,
         "Dockerfile": _DOCKERFILE,
