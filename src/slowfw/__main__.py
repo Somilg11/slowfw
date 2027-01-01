@@ -88,6 +88,22 @@ def _cmd_routes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_graph(args: argparse.Namespace) -> int:
+    """Print a Mermaid flowchart of the route table."""
+    app = _load_app(args.app)
+    print("graph TD")
+    routes = sorted(app.routes, key=lambda r: (r.path, r.method))
+    for index, route in enumerate(routes):
+        # A positional ID is deterministic and cannot collide when different
+        # paths normalise to the same punctuation-free slug.
+        node_id = f"n_{index}"
+        label = f"{route.method} {route.path}"
+        label = label.replace("#", "#35;")
+        label = label.replace('"', "#quot;").replace("<", "#lt;").replace(">", "#gt;")
+        print(f'    {node_id}["{label}"]')
+    return 0
+
+
 def _cmd_openapi(args: argparse.Namespace) -> int:
     app = _load_app(args.app)
     document = json.dumps(app.openapi(), indent=2)
@@ -202,6 +218,10 @@ def build_parser() -> argparse.ArgumentParser:
     routes_parser.add_argument("app")
     routes_parser.add_argument("--json", action="store_true")
     routes_parser.set_defaults(func=_cmd_routes)
+
+    graph_parser = sub.add_parser("graph", help="print a Mermaid graph of routes")
+    graph_parser.add_argument("app")
+    graph_parser.set_defaults(func=_cmd_graph)
 
     openapi_parser = sub.add_parser("openapi", help="print the OpenAPI document")
     openapi_parser.add_argument("app")
