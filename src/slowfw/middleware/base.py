@@ -228,12 +228,23 @@ def adapt(
         # onto the serving loop so the rest of the chain stays async.
         running = loop or asyncio.get_running_loop()
         holder: dict[str, t.Any] = {}
+        current_future: dict[str, t.Any] = {"future": None}
 
         def call_next_sync() -> t.Any:
             future = asyncio.run_coroutine_threadsafe(_capture(call_next(), holder), running)
-            return future.result()
+            current_future["future"] = future
+            try:
+                return future.result()
+            finally:
+                current_future["future"] = None
 
-        outcome = await run_in_threadpool(target, request, response, call_next_sync)
+        try:
+            outcome = await run_in_threadpool(target, request, response, call_next_sync)
+        except asyncio.CancelledError:  # propagate cancellation to wrapped work
+            future = current_future.get("future")
+            if future is not None and not future.done():
+                future.cancel()
+            raise
         return outcome if outcome is not None else holder.get("result")
 
     return bridged_mw
