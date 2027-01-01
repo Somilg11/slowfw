@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import threading
 import time
@@ -257,6 +258,55 @@ class Agent:
             response_format=response_format,
         )
 
+    async def _stream_provider(
+        self,
+        messages: list[Message],
+        tool_schemas: list[dict[str, t.Any]],
+        response_format: dict[str, t.Any] | None,
+    ) -> LLMResponse:
+        """Collect provider ``astream`` chunks into one full response.
+
+        Text deltas are not emitted here: the caller decides whether the
+        response is accepted (within budget, not a tool-call turn, valid
+        structured output) before exposing it to stream consumers.
+        """
+        astream = getattr(self.provider, "astream", None)
+        stream: t.Any = None
+        if astream is not None and (
+            inspect.isasyncgenfunction(astream) or is_async_callable(astream)
+        ):
+            stream = astream(
+                messages,
+                tools=tool_schemas,
+                temperature=self.temperature,
+                response_format=response_format,
+            )
+            if inspect.isawaitable(stream):
+                stream = await stream
+        if stream is None or not hasattr(stream, "__aiter__"):
+            return await self._call_provider(messages, tool_schemas, response_format)
+
+        content_parts: list[str] = []
+        tool_calls: list[t.Any] = []
+        finish_reason: str | None = None
+        usage: t.Any = None
+        async for chunk in stream:
+            if chunk.delta:
+                content_parts.append(chunk.delta)
+            if chunk.tool_calls:
+                tool_calls.extend(chunk.tool_calls)
+            if chunk.finish_reason:
+                finish_reason = chunk.finish_reason
+            if chunk.usage is not None:
+                usage = chunk.usage
+
+        return LLMResponse(
+            content="".join(content_parts),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason or "stop",
+            usage=usage if usage is not None else Usage(),
+        )
+
     def _save_memory(self, session_id: str | None, messages: list[Message]) -> None:
         if session_id and self.memory is not None:
             # Do not persist the system prompt repeatedly across turns.
@@ -295,7 +345,7 @@ class Agent:
 
         for step_num in range(1, self.max_steps + 1):
             step_start = time.perf_counter()
-            llm_resp = await self._call_provider(messages, tool_schemas, response_format)
+            llm_resp = await self._stream_provider(messages, tool_schemas, response_format)
             try:
                 budget.record(llm_resp.usage)
             except LLMProviderError as exc:
@@ -443,6 +493,10 @@ class Agent:
             if self.on_step is not None:
                 await maybe_await(self.on_step(step_record))
             if llm_resp.content:
+                await _emit(
+                    "text_delta",
+                    {"run_id": run_id, "step": step_num, "delta": llm_resp.content},
+                )
                 await _emit(
                     "token", {"run_id": run_id, "step": step_num, "delta": llm_resp.content}
                 )
