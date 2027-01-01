@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Retry and fallback (`slowfw.ai.RetryLLMProvider`)**: retry with exponential
+  backoff and jitter plus a fallback provider chain for synchronous and
+  asynchronous completion and streaming. Honors `Retry-After`, caps backoff
+  safely, never falls back after a stream has emitted output, and stops
+  retrying when an async call is cancelled.
+
 ### Changed
 
 - Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.

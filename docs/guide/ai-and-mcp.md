@@ -271,6 +271,7 @@ troubleshooting.
 - Multi-agent composition via `agent.as_tool()`
 - Zero-dependency `OpenAICompatibleProvider` (OpenAI, Ollama, vLLM, LiteLLM,
   Groq, etc.) and deterministic `MockLLMProvider`
+- `RetryLLMProvider` for retries with exponential backoff and a fallback chain
 
 Mount an agent for both JSON and SSE streaming endpoints:
 
@@ -284,3 +285,27 @@ This registers:
 - `POST /agents/support` — runs the agent and returns JSON
 - `POST /agents/support/stream` — streams `AgentEvent` frames over SSE
 - `GET /llms.txt` — markdown summary of HTTP routes and MCP capabilities
+
+## Retry and Fallback
+
+Wrap a provider with `RetryLLMProvider` to retry transient failures and fall back to secondary providers:
+
+```python
+from slowfw.ai import OpenAICompatibleProvider, MockLLMProvider, RetryLLMProvider
+
+provider = RetryLLMProvider(
+    OpenAICompatibleProvider(base_url="http://localhost:11434/v1", model="llama3"),
+    fallbacks=[MockLLMProvider(responses=["fallback"])],
+    max_attempts=3,
+    base_delay=0.5,
+    max_delay=10.0,
+)
+```
+
+Transient errors (429/5xx, network errors, timeouts, interrupted responses) are
+retried. `Retry-After` headers are honored up to `max_delay`. Permanent errors
+such as 400 or 401 move to the next provider without retries. Delays are never
+negative and the exponential backoff is capped safely. Streaming falls back
+only before the first chunk is emitted; after output has started, the failure
+is raised to the caller. Cancelling an async call stops further retry and
+fallback attempts.

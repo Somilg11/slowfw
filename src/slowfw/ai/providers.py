@@ -11,12 +11,20 @@ Defines clean message/tool/response types plus:
 
 from __future__ import annotations
 
+import email.utils
+import http.client
 import json
+import logging
+import math
 import os
+import random
+import threading
+import time
 import typing as t
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from ..concurrency import run_in_threadpool
 from ..exceptions import ConfigurationError, SlowAPIError
@@ -30,6 +38,8 @@ __all__ = [
     "Message",
     "MockLLMProvider",
     "OpenAICompatibleProvider",
+    "RetryLLMProvider",
+    "RetryableLLMProviderError",
     "TokenBudget",
     "ToolCall",
     "Usage",
@@ -316,6 +326,33 @@ class MockLLMProvider:
             yield chunk
 
 
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (delta seconds or HTTP date)."""
+    if not value:
+        return None
+    raw = value.strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _read_error_body(exc: urllib.error.HTTPError) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="replace")[:500]
+    except Exception:
+        return ""
+
+
 class OpenAICompatibleProvider:
     """Zero-dependency HTTP client for OpenAI-compatible chat completion APIs.
 
@@ -387,6 +424,19 @@ class OpenAICompatibleProvider:
             method="POST",
         )
 
+    @staticmethod
+    def _http_error(exc: urllib.error.HTTPError, *, streaming: bool) -> LLMProviderError:
+        body = _read_error_body(exc)
+        label = "LLM streaming API" if streaming else "LLM API"
+        if exc.code == 429 or exc.code >= 500:
+            retry_after = _parse_retry_after(
+                exc.headers.get("Retry-After") if exc.headers is not None else None
+            )
+            return RetryableLLMProviderError(
+                f"{label} returned {exc.code}: {body}", retry_after=retry_after
+            )
+        return LLMProviderError(f"{label} returned {exc.code}: {body}")
+
     def complete(
         self,
         messages: t.Sequence[Message],
@@ -406,12 +456,22 @@ class OpenAICompatibleProvider:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
-                data = json.loads(resp.read().decode("utf-8"))
+                raw = resp.read()
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise LLMProviderError(f"LLM API returned {exc.code}: {body}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise LLMProviderError(f"LLM API request failed: {exc}") from exc
+            raise self._http_error(exc, streaming=False) from exc
+        except http.client.IncompleteRead as exc:
+            raise RetryableLLMProviderError(
+                "LLM API response was interrupted before completion"
+            ) from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise RetryableLLMProviderError(
+                f"LLM API request failed: {type(exc).__name__}"
+            ) from exc
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LLMProviderError("LLM API returned invalid JSON") from exc
 
         return _parse_openai_response(data, default_model=self.model)
 
@@ -453,68 +513,85 @@ class OpenAICompatibleProvider:
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise LLMProviderError(f"LLM streaming API returned {exc.code}: {body}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise LLMProviderError(f"LLM streaming API request failed: {exc}") from exc
+            raise self._http_error(exc, streaming=True) from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise RetryableLLMProviderError(
+                f"LLM streaming API request failed: {type(exc).__name__}"
+            ) from exc
 
         pending_calls: dict[int, dict[str, t.Any]] = {}
         with resp:
-            for event in parse_sse_lines(resp):
-                if not event.data:
-                    continue
-                if event.data.strip() == "[DONE]":
-                    break
-                try:
-                    chunk_data = json.loads(event.data)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk_data.get("choices") or []
-                usage_raw = chunk_data.get("usage")
-                usage = (
-                    Usage(
-                        input_tokens=int(usage_raw.get("prompt_tokens", 0)),
-                        output_tokens=int(usage_raw.get("completion_tokens", 0)),
+            try:
+                for event in parse_sse_lines(resp):
+                    if not event.data:
+                        continue
+                    if event.data.strip() == "[DONE]":
+                        break
+                    try:
+                        chunk_data = json.loads(event.data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk_data.get("choices") or []
+                    usage_raw = chunk_data.get("usage")
+                    usage = (
+                        Usage(
+                            input_tokens=int(usage_raw.get("prompt_tokens", 0)),
+                            output_tokens=int(usage_raw.get("completion_tokens", 0)),
+                        )
+                        if isinstance(usage_raw, dict)
+                        else None
                     )
-                    if isinstance(usage_raw, dict)
-                    else None
-                )
-                if not choices:
-                    if usage is not None:
-                        yield LLMChunk(usage=usage)
-                    continue
-                choice = choices[0]
-                delta = choice.get("delta") or {}
-                content = delta.get("content") or ""
-                for tc in delta.get("tool_calls") or []:
-                    idx = int(tc.get("index", 0))
-                    entry = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                    if tc.get("id"):
-                        entry["id"] = tc["id"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["arguments"] += fn["arguments"]
-                finish_reason = choice.get("finish_reason")
-                if content or finish_reason or usage:
-                    emitted_calls: list[ToolCall] = []
-                    if finish_reason and pending_calls:
-                        for _, entry in sorted(pending_calls.items()):
-                            emitted_calls.append(
-                                ToolCall(
-                                    id=entry["id"] or f"call_{len(emitted_calls)}",
-                                    name=entry["name"],
-                                    arguments=_safe_parse_json_dict(entry["arguments"]),
+                    if not choices:
+                        if usage is not None:
+                            yield LLMChunk(usage=usage)
+                        continue
+                    choice = choices[0]
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content") or ""
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index", 0))
+                        entry = pending_calls.setdefault(
+                            idx, {"id": "", "name": "", "arguments": ""}
+                        )
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["arguments"] += fn["arguments"]
+                    finish_reason = choice.get("finish_reason")
+                    if content or finish_reason or usage:
+                        emitted_calls: list[ToolCall] = []
+                        if finish_reason and pending_calls:
+                            for _, entry in sorted(pending_calls.items()):
+                                emitted_calls.append(
+                                    ToolCall(
+                                        id=entry["id"] or f"call_{len(emitted_calls)}",
+                                        name=entry["name"],
+                                        arguments=_safe_parse_json_dict(entry["arguments"]),
+                                    )
                                 )
-                            )
-                        pending_calls.clear()
-                    yield LLMChunk(
-                        delta=content,
-                        tool_calls=emitted_calls,
-                        finish_reason=finish_reason,
-                        usage=usage,
-                    )
+                            pending_calls.clear()
+                        yield LLMChunk(
+                            delta=content,
+                            tool_calls=emitted_calls,
+                            finish_reason=finish_reason,
+                            usage=usage,
+                        )
+            except http.client.IncompleteRead as exc:
+                raise RetryableLLMProviderError(
+                    "LLM streaming API response was interrupted before completion"
+                ) from exc
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+            ) as exc:
+                raise RetryableLLMProviderError(
+                    f"LLM streaming API request failed: {type(exc).__name__}"
+                ) from exc
 
     async def astream(
         self,
@@ -537,6 +614,411 @@ class OpenAICompatibleProvider:
             )
         ):
             yield chunk
+
+
+class RetryableLLMProviderError(LLMProviderError):
+    """Raised when a provider failure is retryable."""
+
+    def __init__(self, message: str = "", *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class _RetryCancelled(LLMProviderError):
+    """Internal signal that stops a retry loop after caller cancellation."""
+
+
+class RetryLLMProvider:
+    """Wrapper that adds retry, exponential backoff, and fallback chain to an LLMProvider.
+
+    Usage::
+
+        primary = OpenAICompatibleProvider(...)
+        fallback = MockLLMProvider(responses=["fallback"])
+        provider = RetryLLMProvider(
+            primary,
+            fallbacks=[fallback],
+            max_attempts=3,
+            base_delay=0.1,
+            max_delay=2.0,
+        )
+    """
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        fallbacks: t.Sequence[LLMProvider] = (),
+        max_attempts: int = 3,
+        base_delay: float = 0.5,
+        max_delay: float = 30.0,
+        jitter: bool = True,
+        retryable: t.Callable[[Exception], bool] | None = None,
+    ) -> None:
+        if not math.isfinite(base_delay) or not math.isfinite(max_delay):
+            raise ConfigurationError(
+                "RetryLLMProvider base_delay and max_delay must be finite numbers"
+            )
+        self._primary = provider
+        self._fallbacks = list(fallbacks)
+        self._max_attempts = max(1, max_attempts)
+        self._base_delay = max(0.0, base_delay)
+        self._max_delay = max(0.0, max_delay)
+        self._jitter = jitter
+        self._retryable = retryable or (
+            lambda exc: isinstance(
+                exc, (RetryableLLMProviderError, TimeoutError, OSError, http.client.IncompleteRead)
+            )
+        )
+        self._logger = logging.getLogger("slowfw.ai")
+
+    def _retry_delay(self, attempt: int, retry_after: float | None = None) -> float:
+        cap = self._max_delay
+        if retry_after is not None and math.isfinite(retry_after):
+            return max(0.0, min(max(0.0, retry_after), cap))
+        if self._base_delay <= 0.0 or cap <= 0.0:
+            delay = 0.0
+        elif self._base_delay >= cap:
+            delay = cap
+        else:
+            steps = max(0, attempt - 1)
+            # Find the exponent that reaches the cap using logarithms so the
+            # geometric series never overflows for large attempt numbers.
+            threshold = max(0, math.ceil(math.log2(cap) - math.log2(self._base_delay)))
+            exponent = min(steps, threshold)
+            try:
+                delay = min(math.ldexp(self._base_delay, exponent), cap)
+            except OverflowError:
+                delay = cap
+        if self._jitter:
+            delay *= 0.5 + random.random() * 0.5  # noqa: S311
+        return max(0.0, delay)
+
+    @staticmethod
+    def _retry_after_for(exc: Exception) -> float | None:
+        if isinstance(exc, RetryableLLMProviderError):
+            return exc.retry_after
+        value = getattr(exc, "retry_after", None)
+        return float(value) if isinstance(value, int | float) else None
+
+    @staticmethod
+    def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _RetryCancelled("Retry cancelled")
+
+    @staticmethod
+    def _wait(delay: float, cancel_event: threading.Event | None) -> bool:
+        if cancel_event is None:
+            time.sleep(delay)
+            return True
+        return not cancel_event.wait(delay)
+
+    def _try_complete(
+        self,
+        provider: LLMProvider,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        response_format: dict[str, t.Any] | None,
+        cancel_event: threading.Event | None = None,
+    ) -> LLMResponse:
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            self._raise_if_cancelled(cancel_event)
+            try:
+                return provider.complete(
+                    messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
+            except _RetryCancelled:
+                raise
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _RetryCancelled("Retry cancelled") from exc
+                last_exc = exc
+                if not self._retryable(exc) or attempt == self._max_attempts:
+                    raise
+                delay = self._retry_delay(attempt, self._retry_after_for(exc))
+                self._logger.warning(
+                    "LLM provider %s failed on attempt %d/%d (%s); retrying in %.3fs",
+                    type(provider).__name__,
+                    attempt,
+                    self._max_attempts,
+                    type(exc).__name__,
+                    delay,
+                )
+                if not self._wait(delay, cancel_event):
+                    raise _RetryCancelled("Retry cancelled") from exc
+        assert last_exc is not None
+        raise last_exc
+
+    def _complete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        response_format: dict[str, t.Any] | None,
+        cancel_event: threading.Event | None,
+    ) -> LLMResponse:
+        providers = [self._primary, *self._fallbacks]
+        last_exc: Exception | None = None
+        for index, prov in enumerate(providers):
+            self._raise_if_cancelled(cancel_event)
+            try:
+                response = self._try_complete(
+                    prov,
+                    messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                    cancel_event=cancel_event,
+                )
+            except _RetryCancelled:
+                raise
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _RetryCancelled("Retry cancelled") from exc
+                last_exc = exc
+                if index + 1 < len(providers):
+                    self._logger.warning(
+                        "LLM provider %s failed (%s); falling back to %s",
+                        type(prov).__name__,
+                        type(exc).__name__,
+                        type(providers[index + 1]).__name__,
+                    )
+                continue
+            if index > 0:
+                self._logger.warning(
+                    "LLM fallback %s succeeded after %d provider failure(s)",
+                    type(prov).__name__,
+                    index,
+                )
+            return response
+        assert last_exc is not None
+        raise last_exc
+
+    def complete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> LLMResponse:
+        return self._complete(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            cancel_event=None,
+        )
+
+    async def acomplete(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> LLMResponse:
+        cancel_event = threading.Event()
+        try:
+            return await run_in_threadpool(
+                self._complete,
+                messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=response_format,
+                cancel_event=cancel_event,
+            )
+        finally:
+            cancel_event.set()
+
+    def _chunk_response(self, resp: LLMResponse) -> t.Iterator[LLMChunk]:
+        words = resp.content.split(" ") if resp.content else []
+        for idx, word in enumerate(words):
+            suffix = " " if idx < len(words) - 1 else ""
+            yield LLMChunk(delta=word + suffix)
+        yield LLMChunk(
+            tool_calls=list(resp.tool_calls),
+            finish_reason=resp.finish_reason,
+            usage=resp.usage,
+        )
+
+    def _stream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        response_format: dict[str, t.Any] | None,
+        cancel_event: threading.Event | None,
+    ) -> t.Iterator[LLMChunk]:
+        providers = [self._primary, *self._fallbacks]
+        last_exc: Exception | None = None
+        for index, prov in enumerate(providers):
+            self._raise_if_cancelled(cancel_event)
+            stream_fn = getattr(prov, "stream", None)
+            if stream_fn is None:
+                try:
+                    resp = self._try_complete(
+                        prov,
+                        messages,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        response_format=response_format,
+                        cancel_event=cancel_event,
+                    )
+                except _RetryCancelled:
+                    raise
+                except Exception as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _RetryCancelled("Retry cancelled") from exc
+                    last_exc = exc
+                    if index + 1 < len(providers):
+                        self._logger.warning(
+                            "LLM provider %s stream failed (%s); falling back to %s",
+                            type(prov).__name__,
+                            type(exc).__name__,
+                            type(providers[index + 1]).__name__,
+                        )
+                    continue
+                yield from self._chunk_response(resp)
+                return
+
+            for attempt in range(1, self._max_attempts + 1):
+                self._raise_if_cancelled(cancel_event)
+                emitted = False
+                iterator: t.Iterator[LLMChunk] | None = None
+                try:
+                    iterator = iter(
+                        stream_fn(
+                            messages,
+                            tools=tools,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            response_format=response_format,
+                        )
+                    )
+                    while True:
+                        try:
+                            chunk = next(iterator)
+                        except StopIteration:
+                            return
+                        emitted = True
+                        yield chunk
+                except _RetryCancelled:
+                    raise
+                except Exception as exc:
+                    if emitted:
+                        # Output has already been exposed; never append output
+                        # from another attempt or fallback provider.
+                        raise
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _RetryCancelled("Retry cancelled") from exc
+                    last_exc = exc
+                    if not self._retryable(exc) or attempt == self._max_attempts:
+                        break
+                    delay = self._retry_delay(attempt, self._retry_after_for(exc))
+                    self._logger.warning(
+                        "LLM provider %s stream failed on attempt %d/%d (%s); retrying in %.3fs",
+                        type(prov).__name__,
+                        attempt,
+                        self._max_attempts,
+                        type(exc).__name__,
+                        delay,
+                    )
+                    if not self._wait(delay, cancel_event):
+                        raise _RetryCancelled("Retry cancelled") from exc
+                finally:
+                    if iterator is not None:
+                        close = getattr(iterator, "close", None)
+                        if close is not None:
+                            try:
+                                close()
+                            except Exception as close_exc:
+                                self._logger.debug(
+                                    "Failed to close LLM stream (%s)",
+                                    type(close_exc).__name__,
+                                )
+            if index + 1 < len(providers):
+                self._logger.warning(
+                    "LLM provider %s stream failed (%s); falling back to %s",
+                    type(prov).__name__,
+                    type(last_exc).__name__ if last_exc is not None else "unknown",
+                    type(providers[index + 1]).__name__,
+                )
+        assert last_exc is not None
+        raise last_exc
+
+    def stream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> t.Iterator[LLMChunk]:
+        yield from self._stream(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            cancel_event=None,
+        )
+
+    async def astream(
+        self,
+        messages: t.Sequence[Message],
+        *,
+        tools: t.Sequence[dict[str, t.Any]] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, t.Any] | None = None,
+    ) -> t.AsyncIterator[LLMChunk]:
+        cancel_event = threading.Event()
+        iterator = self._stream(
+            messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            cancel_event=cancel_event,
+        )
+        sentinel: t.Any = object()
+        try:
+            while True:
+                chunk = await run_in_threadpool(next, iterator, sentinel)
+                if chunk is sentinel:
+                    break
+                yield chunk
+        finally:
+            cancel_event.set()
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except (ValueError, RuntimeError) as exc:
+                    self._logger.debug(
+                        "LLM stream could not be closed synchronously (%s)",
+                        type(exc).__name__,
+                    )
 
 
 def _safe_parse_json_dict(raw: str | dict[str, t.Any]) -> dict[str, t.Any]:
