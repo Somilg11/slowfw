@@ -696,6 +696,45 @@ class TestMCPServer:
         )
         assert allowed.status_code == 200
 
+    def test_mcp_notifications_broadcast_to_each_session(self, make_client) -> None:
+        app = SlowAPI()
+        mcp = MCPServer(name="notify-demo")
+        app.mount_mcp(mcp, path="/mcp")
+        client = make_client(app)
+
+        def init_session() -> str:
+            resp = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            assert resp.status_code == 200
+            return resp.headers["mcp-session-id"]
+
+        sid_a = init_session()
+        sid_b = init_session()
+
+        # One notification queued after both sessions exist must reach both.
+        mcp.notify("notifications/tools/list_changed")
+
+        for sid in (sid_a, sid_b):
+            resp = client.get("/mcp", headers={"mcp-session-id": sid})
+            assert resp.status_code == 200
+            methods = [
+                json.loads(str(ev.data)).get("method")
+                for ev in parse_sse_lines(resp.text.splitlines())
+                if ev.event == "message"
+            ]
+            assert "notifications/tools/list_changed" in methods
+
+        # A session that already drained must not receive the same event again.
+        again = client.get("/mcp", headers={"mcp-session-id": sid_a})
+        methods = [
+            json.loads(str(ev.data)).get("method")
+            for ev in parse_sse_lines(again.text.splitlines())
+            if ev.event == "message"
+        ]
+        assert methods == []
+
     def test_mcp_stdio_transport(self) -> None:
         mcp = MCPServer(name="stdio-demo", version="0.1.0")
 
