@@ -85,11 +85,17 @@ class TestLifespan:
 
 class TestWebSocketScope:
     def test_a_websocket_connection_is_closed_cleanly_not_hung(self):
-        """WebSockets are on the roadmap; until then, refuse rather than hang."""
+        """A connect/disconnect sequence completes without hanging."""
         sent: list[dict] = []
+        events = iter(
+            [
+                {"type": "websocket.connect"},
+                {"type": "websocket.disconnect", "code": 1000},
+            ]
+        )
 
         async def receive() -> dict:
-            return {"type": "websocket.connect"}
+            return next(events)
 
         async def send(message: dict) -> None:
             sent.append(message)
@@ -98,7 +104,7 @@ class TestWebSocketScope:
             ASGIAdapter(SlowAPI())({"type": "websocket", "path": "/ws"}, receive, send)
         )
 
-        assert sent == [{"type": "websocket.close", "code": 1011}]
+        assert sent == [{"type": "websocket.accept"}]
 
 
 class _Capture(logging.Handler):
