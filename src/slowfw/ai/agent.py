@@ -59,31 +59,91 @@ class MemoryStore(t.Protocol):
 
 
 class InMemoryStore:
-    """Thread-safe in-process conversation store with an optional turn cap."""
+    """Thread-safe in-process conversation store with an optional message cap.
+
+    Retention policy
+    ----------------
+    History is trimmed to the most recent ``max_messages`` entries by simple
+    slicing (``messages[-max_messages:]``).  Orphaned tool-result messages
+    whose assistant tool call was trimmed are dropped so a retained history
+    never starts with a dangling tool result.
+    Callers that need whole-turn retention should set ``max_messages`` high
+    enough to cover complete turns or implement a custom ``MemoryStore``.
+
+    ``max_messages == 0`` disables trimming entirely (all messages kept).
+    ``max_messages < 0`` is rejected.
+    ``clear(session_id)`` removes the session outright.
+
+    ``generation()`` returns an opaque token for optimistic concurrency checks.
+    Pass it as ``expected_generation`` to ``save()`` to reject stale writes
+    after an eviction or clear. Generation metadata stays bounded by
+    ``max_sessions``.
+    """
 
     def __init__(self, *, max_messages: int = 100, max_sessions: int = 10_000) -> None:
+        if max_messages < 0:
+            raise ValueError("max_messages must be >= 0")
+        if max_sessions < 1:
+            raise ValueError("max_sessions must be >= 1")
         self._sessions: dict[str, list[Message]] = {}
+        self._generations: dict[str, int] = {}
+        self._next_generation = 0
+        self._absent_generation = 0
         self._lock = threading.Lock()
         self.max_messages = max_messages
         self.max_sessions = max_sessions
+
+    def generation(self, session_id: str) -> int:
+        with self._lock:
+            if session_id in self._sessions:
+                return self._generations[session_id]
+            return self._absent_generation
 
     def load(self, session_id: str) -> list[Message]:
         with self._lock:
             return list(self._sessions.get(session_id, ()))
 
-    def save(self, session_id: str, messages: t.Sequence[Message]) -> None:
+    @staticmethod
+    def _trim(messages: list[Message], max_messages: int) -> list[Message]:
+        if max_messages > 0:
+            trimmed = messages[-max_messages:]
+        else:
+            trimmed = list(messages)
+        # Drop orphaned tool results whose assistant tool call was trimmed.
+        while trimmed and trimmed[0].role == "tool":
+            trimmed.pop(0)
+        return trimmed
+
+    def save(
+        self,
+        session_id: str,
+        messages: t.Sequence[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         with self._lock:
-            if session_id not in self._sessions and len(self._sessions) >= self.max_sessions:
+            is_new = session_id not in self._sessions
+            current = self._absent_generation if is_new else self._generations[session_id]
+            if expected_generation is not None and expected_generation != current:
+                # Session was cleared/modified/evicted since load; skip stale save.
+                return
+            if is_new and len(self._sessions) >= self.max_sessions:
                 oldest = next(iter(self._sessions))
                 del self._sessions[oldest]
-            trimmed = (
-                list(messages)[-self.max_messages :] if self.max_messages > 0 else list(messages)
-            )
-            self._sessions[session_id] = trimmed
+                self._generations.pop(oldest, None)
+                # Retire the absent-session token so a stale save for the
+                # evicted session cannot match the empty slot again.
+                self._absent_generation -= 1
+            self._sessions[session_id] = self._trim(list(messages), self.max_messages)
+            self._next_generation += 1
+            self._generations[session_id] = self._next_generation
 
     def clear(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+            self._generations.pop(session_id, None)
+            # Invalidate pending saves without adding metadata for absent IDs.
+            self._absent_generation -= 1
 
 
 @dataclass(slots=True)
@@ -257,11 +317,23 @@ class Agent:
             response_format=response_format,
         )
 
-    def _save_memory(self, session_id: str | None, messages: list[Message]) -> None:
+    def _save_memory(
+        self,
+        session_id: str | None,
+        messages: list[Message],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         if session_id and self.memory is not None:
             # Do not persist the system prompt repeatedly across turns.
             non_system = [m for m in messages if m.role != "system"]
-            self.memory.save(session_id, non_system)
+            save = getattr(self.memory, "save", None)
+            if save is None:
+                return
+            try:
+                save(session_id, non_system, expected_generation=expected_generation)
+            except TypeError:
+                save(session_id, non_system)
 
     async def _execute_loop(
         self,
@@ -275,6 +347,12 @@ class Agent:
     ) -> AgentRunResult:
         run_id = uuid.uuid4().hex
         started = time.perf_counter()
+        loaded_generation: int | None = None
+        if session_id and self.memory is not None and hasattr(self.memory, "generation"):
+            try:
+                loaded_generation = self.memory.generation(session_id)
+            except Exception:
+                loaded_generation = None
         messages = self._build_initial_messages(prompt, session_id=session_id, history=history)
         tool_schemas = self.registry.to_openai_schemas()
         response_format = self._response_format()
@@ -483,7 +561,7 @@ class Agent:
                     )
                     return result
 
-            self._save_memory(session_id, messages)
+            self._save_memory(session_id, messages, expected_generation=loaded_generation)
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             result = AgentRunResult(
                 run_id=run_id,

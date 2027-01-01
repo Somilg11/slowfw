@@ -447,6 +447,116 @@ class TestAgentRuntime:
         assert result.is_error is False
         assert result.content == "42"
 
+    def test_memory_retention_zero_cap(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+
+        store = InMemoryStore(max_messages=0)
+        msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert [m.content for m in loaded] == [f"m{i}" for i in range(5)]
+
+    def test_memory_retention_bounded(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+
+        store = InMemoryStore(max_messages=3)
+        msgs = [Message(role="user", content=f"m{i}") for i in range(5)]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert [m.content for m in loaded] == ["m2", "m3", "m4"]
+
+    def test_memory_retention_clear(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+
+        store = InMemoryStore(max_messages=10)
+        store.save("s1", [Message(role="user", content="hi")])
+        assert len(store.load("s1")) == 1
+        store.clear("s1")
+        assert store.load("s1") == []
+
+    def test_memory_retention_tool_call_turn(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message, ToolCall
+
+        store = InMemoryStore(max_messages=4)
+        msgs = [
+            Message(role="user", content="weather?"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="get_temp", arguments={})],
+            ),
+            Message(role="tool", content='{"temp": 21}', tool_call_id="c1"),
+            Message(role="assistant", content="It is 21C"),
+        ]
+        store.save("s1", msgs)
+        loaded = store.load("s1")
+        assert [m.role for m in loaded] == ["user", "assistant", "tool", "assistant"]
+        # With cap of 2, trims to last 2 then drops the orphaned tool result,
+        # leaving only the final assistant message.
+        store2 = InMemoryStore(max_messages=2)
+        store2.save("s1", msgs)
+        loaded2 = store2.load("s1")
+        assert [m.content for m in loaded2] == ["It is 21C"]
+
+    def test_memory_retention_sessions_isolated(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+
+        store = InMemoryStore(max_messages=10)
+        store.save("s1", [Message(role="user", content="hello")])
+        store.save("s2", [Message(role="user", content="world")])
+        assert store.load("s1")[0].content == "hello"
+        assert store.load("s2")[0].content == "world"
+
+    def test_memory_generation_rejects_stale_save_after_eviction(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+
+        store = InMemoryStore(max_messages=10, max_sessions=1)
+        stale_generation = store.generation("a")
+        store.save("a", [Message(role="user", content="old")])
+        store.save("b", [Message(role="user", content="recent")])
+
+        store.save(
+            "a",
+            [Message(role="user", content="stale")],
+            expected_generation=stale_generation,
+        )
+        assert store.load("a") == []
+        assert [m.content for m in store.load("b")] == ["recent"]
+        assert len(store._sessions) == 1
+        assert len(store._generations) == 1
+
+        fresh_generation = store.generation("a")
+        store.save(
+            "a",
+            [Message(role="user", content="fresh")],
+            expected_generation=fresh_generation,
+        )
+        assert [m.content for m in store.load("a")] == ["fresh"]
+
+    def test_memory_generation_metadata_bounded_for_absent_clears(self) -> None:
+        from slowfw.ai.agent import InMemoryStore, Message
+
+        store = InMemoryStore(max_messages=10, max_sessions=2)
+        store.save("kept-a", [Message(role="user", content="a")])
+        store.save("kept-b", [Message(role="user", content="b")])
+        stale_generation = store.generation("missing")
+
+        for index in range(1000):
+            store.clear(f"missing-{index}")
+        store.clear("missing")
+
+        assert len(store._sessions) == 2
+        assert len(store._generations) == 2
+        assert [m.content for m in store.load("kept-a")] == ["a"]
+        assert [m.content for m in store.load("kept-b")] == ["b"]
+
+        store.save(
+            "missing",
+            [Message(role="user", content="stale")],
+            expected_generation=stale_generation,
+        )
+        assert store.load("missing") == []
+
 
 class TestMCPServer:
     def _build_app(self) -> SlowAPI:
