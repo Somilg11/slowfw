@@ -271,6 +271,25 @@ troubleshooting.
 - Multi-agent composition via `agent.as_tool()`
 - Zero-dependency `OpenAICompatibleProvider` (OpenAI, Ollama, vLLM, LiteLLM,
   Groq, etc.) and deterministic `MockLLMProvider`
+- Native `GeminiProvider` for the Google Gemini `generateContent` API
+
+### Gemini provider
+
+`GeminiProvider` uses only the standard library and reads its API key from the
+`GEMINI_API_KEY` environment variable or the `api_key` argument:
+
+```python
+from slowfw.ai import GeminiProvider
+
+provider = GeminiProvider(model="gemini-2.0-flash")  # GEMINI_API_KEY env var
+# or: GeminiProvider(api_key="...", timeout=30.0, headers={"X-Custom": "1"})
+```
+
+It supports `complete()`, `acomplete()`, `stream()`, and `astream()` with tool
+calls, structured outputs (`response_format`), and usage reporting. Tool
+schemas and `responseSchema` values are converted to the Gemini schema subset
+(types uppercased, local `$ref`s resolved). The API key is sent in the
+`x-goog-api-key` header and is not forwarded to other origins on redirects.
 
 Mount an agent for both JSON and SSE streaming endpoints:
 

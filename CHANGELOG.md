@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Gemini provider (`slowfw.ai.providers.GeminiProvider`)**: zero-dependency
+  stdlib client for the Google Gemini `generateContent` API with completion,
+  async, and streaming support, tool calls, structured outputs, and usage
+  reporting.
+
 ### Changed
 
 - Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.
