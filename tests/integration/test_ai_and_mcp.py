@@ -478,6 +478,125 @@ class TestMCPServer:
         app.enable_ai_discovery("/llms.txt")
         return app
 
+    def test_mcp_resource_prompt_schema_edge_cases(self, make_client) -> None:
+        """URI template matching, optional/default prompt params, invalid args, error shape."""
+        app = self._build_app()
+        client = make_client(app)
+
+        # URI template matching: slug with special chars should not match (no slashes)
+        read_bad = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": {"uri": "doc://a/b"},
+            },
+        ).json()
+        assert read_bad["error"]["code"] == -32002
+        assert read_bad["id"] == 10
+        assert read_bad["jsonrpc"] == "2.0"
+
+        # Valid template match with multi-char slug
+        read_ok = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": {"uri": "doc://hello-world"},
+            },
+        ).json()
+        assert read_ok["id"] == 11
+        assert read_ok["result"]["contents"][0]["text"] == "# hello-world"
+
+        # Static resource mime types
+        static_list = client.post(
+            "/mcp", json={"jsonrpc": "2.0", "id": 12, "method": "resources/list"}
+        ).json()
+        mime_map = {r["uri"]: r["mimeType"] for r in static_list["result"]["resources"]}
+        assert mime_map["config://version"] == "application/json"
+        assert mime_map["bin://blob"] == "application/octet-stream"
+
+        # Prompt with default param omitted
+        prompt_default = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "prompts/get",
+                "params": {"name": "review_prompt", "arguments": {"code": "x = 1"}},
+            },
+        ).json()
+        default_text = prompt_default["result"]["messages"][0]["content"]["text"]
+        assert "security" in default_text
+        assert "x = 1" in default_text
+
+        # Prompt with explicit focus
+        prompt_focus = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "prompts/get",
+                "params": {
+                    "name": "review_prompt",
+                    "arguments": {"code": "x = 1", "focus": "perf"},
+                },
+            },
+        ).json()
+        focus_text = prompt_focus["result"]["messages"][0]["content"]["text"]
+        assert "perf" in focus_text
+        assert "x = 1" in focus_text
+
+        # Invalid prompt args: missing required
+        prompt_bad = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "prompts/get",
+                "params": {"name": "review_prompt", "arguments": {}},
+            },
+        ).json()
+        assert prompt_bad["id"] == 15
+        assert prompt_bad["error"]["code"] == -32602
+        assert "message" in prompt_bad["error"]
+        assert isinstance(prompt_bad["error"]["message"], str) and prompt_bad["error"]["message"]
+        assert prompt_bad["jsonrpc"] == "2.0"
+
+        # Unknown prompt name
+        prompt_unknown = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "prompts/get",
+                "params": {"name": "nope", "arguments": {"code": "x"}},
+            },
+        ).json()
+        assert prompt_unknown["id"] == 16
+        assert prompt_unknown["error"]["code"] == -32601
+        assert "message" in prompt_unknown["error"]
+        assert isinstance(prompt_unknown["error"]["message"], str) and prompt_unknown["error"]["message"]
+        assert prompt_unknown["jsonrpc"] == "2.0"
+
+        # prompts/list includes arguments metadata
+        plist = client.post(
+            "/mcp", json={"jsonrpc": "2.0", "id": 17, "method": "prompts/list"}
+        ).json()
+        prompt_entry = next(
+            p for p in plist["result"]["prompts"] if p["name"] == "review_prompt"
+        )
+        args = prompt_entry["arguments"]
+        arg_names = [a["name"] for a in args]
+        assert "code" in arg_names
+        assert "focus" in arg_names
+        code_arg = next(a for a in args if a["name"] == "code")
+        assert code_arg["required"] is True
+        focus_arg = next(a for a in args if a["name"] == "focus")
+        assert focus_arg["required"] is False
+
     def test_mcp_streamable_http_full_lifecycle(self, make_client) -> None:
         app = self._build_app()
         client = make_client(app)
