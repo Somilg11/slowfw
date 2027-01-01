@@ -31,6 +31,7 @@ CLI-launched MCP servers).
 from __future__ import annotations
 
 import base64
+import hmac
 import inspect
 import json
 import re
@@ -198,6 +199,7 @@ class MCPServer:
         allowed_origins: t.Sequence[str] | None = None,
         require_session: bool = False,
         session_ttl: float = 3600.0,
+        auth_token: str | None = None,
     ) -> None:
         self.name = name
         self.version = version
@@ -209,6 +211,17 @@ class MCPServer:
         self.allowed_origins = set(allowed_origins) if allowed_origins is not None else None
         self.require_session = require_session
         self.session_ttl = session_ttl
+        if auth_token is not None:
+            if not auth_token:
+                raise ConfigurationError("auth_token must not be empty")
+            try:
+                auth_token.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise ConfigurationError("auth_token must be ASCII") from exc
+            if auth_token != auth_token.strip():
+                raise ConfigurationError("auth_token must not have leading or trailing whitespace")
+        self.auth_token = auth_token
+        self._auth_token_bytes = auth_token.encode("ascii") if auth_token is not None else None
         self._sessions: dict[str, _SessionState] = {}
         self._lock = threading.Lock()
         self._app: SlowAPI | None = None
@@ -586,6 +599,25 @@ class MCPServer:
             return True  # non-browser MCP clients omit Origin
         return "*" in self.allowed_origins or origin in self.allowed_origins
 
+    def _authorized(self, request: Request) -> bool:
+        expected = self._auth_token_bytes
+        if expected is None:
+            return True
+        auth = request.get("authorization") or ""
+        try:
+            auth.encode("ascii")
+        except UnicodeEncodeError:
+            # Reject non-ASCII values before whitespace normalization can hide
+            # characters such as non-breaking spaces.
+            return False
+        parts = auth.split(None, 1)
+        scheme = parts[0].lower() if parts else ""
+        token = parts[1].strip() if len(parts) == 2 else ""
+        if scheme != "bearer" or not token:
+            return False
+        provided = token.encode("ascii")
+        return hmac.compare_digest(provided, expected)
+
     def mount(
         self,
         app: SlowAPI,
@@ -606,6 +638,9 @@ class MCPServer:
                 return res.status(403).json(
                     _jsonrpc_error(None, INVALID_REQUEST, "Origin not allowed")
                 )
+            if not mcp._authorized(req):
+                res.set("WWW-Authenticate", "Bearer")
+                return res.status(401).json(_jsonrpc_error(None, INVALID_REQUEST, "Unauthorized"))
             try:
                 raw_body = await req.body()
                 payload = json.loads(raw_body.decode(req.charset or "utf-8"))
@@ -649,6 +684,9 @@ class MCPServer:
         async def mcp_get(req: Request, res: Response) -> Response:
             if not mcp._origin_ok(req):
                 return res.status(403).text("Origin not allowed")
+            if not mcp._authorized(req):
+                res.set("WWW-Authenticate", "Bearer")
+                return res.status(401).text("Unauthorized")
             headers = {"mcp-session-id": req.get("mcp-session-id") or ""}
             if not headers["mcp-session-id"]:
                 headers.clear()
@@ -668,6 +706,9 @@ class MCPServer:
         async def mcp_delete(req: Request, res: Response) -> Response:
             if not mcp._origin_ok(req):
                 return res.status(403).text("Origin not allowed")
+            if not mcp._authorized(req):
+                res.set("WWW-Authenticate", "Bearer")
+                return res.status(401).text("Unauthorized")
             sid = req.get("mcp-session-id")
             mcp._delete_session(sid)
             return res.status(204).end()
@@ -702,7 +743,10 @@ class MCPServer:
 
         if expose_manifest:
 
-            def mcp_manifest(res: Response) -> Response:
+            def mcp_manifest(req: Request, res: Response) -> Response:
+                if not mcp._authorized(req):
+                    res.set("WWW-Authenticate", "Bearer")
+                    return res.status(401).text("Unauthorized")
                 return res.json(
                     {
                         "name": mcp.name,

@@ -696,6 +696,56 @@ class TestMCPServer:
         )
         assert allowed.status_code == 200
 
+    def test_mcp_bearer_auth_protects_all_http_routes(self, make_client) -> None:
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token="")
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token="s\u00e9cret")
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token=" secret-token")
+        with pytest.raises(ConfigurationError):
+            MCPServer(auth_token="secret-token ")
+        app = SlowAPI()
+        mcp = MCPServer(name="auth-demo", auth_token="secret-token")
+        app.mount_mcp(mcp, path="/mcp")
+        client = make_client(app)
+
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        missing = client.post("/mcp", json=payload)
+        assert missing.status_code == 401
+        assert missing.headers.get("www-authenticate") == "Bearer"
+        assert client.get("/mcp").status_code == 401
+        assert client.delete("/mcp").status_code == 401
+        assert client.get("/.well-known/mcp.json").status_code == 401
+        assert (
+            client.post("/mcp", headers={"authorization": "Bearer wrong"}, json=payload).status_code
+            == 401
+        )
+        # Non-ASCII bearer values are malformed: 401, never a 500 TypeError.
+        assert (
+            client.post(
+                "/mcp", headers={"authorization": "Bearer s\u00e9cret"}, json=payload
+            ).status_code
+            == 401
+        )
+        # Non-ASCII whitespace must not be stripped into a valid credential.
+        for value in ("Bearer \u00a0secret-token", "Bearer secret-token\u00a0"):
+            assert (
+                client.post("/mcp", headers={"authorization": value}, json=payload).status_code
+                == 401
+            )
+
+        good = {"authorization": "bearer secret-token"}
+        ok = client.post("/mcp", headers=good, json=payload)
+        assert ok.status_code == 200
+        assert client.get("/.well-known/mcp.json", headers=good).status_code == 200
+        sid = client.post(
+            "/mcp",
+            headers=good,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        ).headers["mcp-session-id"]
+        assert client.delete("/mcp", headers={**good, "mcp-session-id": sid}).status_code == 204
+
     def test_mcp_stdio_transport(self) -> None:
         mcp = MCPServer(name="stdio-demo", version="0.1.0")
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional bearer-token authentication for MCP HTTP transport via `MCPServer(auth_token=...)`.
+
 ### Changed
 
 - Pin GitHub Actions to immutable commit SHAs, update CodeQL to v4, prevent checkout-token persistence, and annotate lint findings in pull requests.
