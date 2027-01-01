@@ -100,6 +100,133 @@ def _cmd_openapi(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_ref(doc: dict, ref: str):
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node = doc
+    for part in ref.lstrip("#/").split("/"):
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
+    return node
+
+
+def _normalize_input(data):
+    if isinstance(data, list):
+        # MCP tool-schema export: treat as a list of tools, no paths.
+        return {}, {}, data
+    if not isinstance(data, dict):
+        return {}, {}, []
+    paths = data.get("paths", {}) or {}
+    webhooks = data.get("webhooks", {}) or {}
+    tools = data.get("tools", [])
+    if not isinstance(tools, list):
+        tools = []
+    return paths, webhooks, tools
+
+
+def _path_item(doc, item):
+    if isinstance(item, dict) and "$ref" in item:
+        resolved = _resolve_ref(doc, item["$ref"])
+        if isinstance(resolved, dict):
+            return resolved
+    return item if isinstance(item, dict) else {}
+
+
+def _schema_type(schema):
+    if not isinstance(schema, dict):
+        return None
+    return schema.get("type")
+
+
+def _cmd_openapi_diff(args: argparse.Namespace) -> int:
+    """Compare two OpenAPI documents and report breaking changes."""
+    with open(args.baseline, encoding="utf-8") as fp:
+        baseline_raw = json.load(fp)
+    with open(args.current, encoding="utf-8") as fp:
+        current_raw = json.load(fp)
+
+    base_paths, base_webhooks, base_tools = _normalize_input(baseline_raw)
+    curr_paths, curr_webhooks, curr_tools = _normalize_input(current_raw)
+
+    METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
+
+    removed_ops = []
+    removed_responses = []
+    breaking_changes = []
+
+    def compare_ops(container_name, base_map, curr_map, doc_base, doc_curr):
+        nonlocal removed_ops, removed_responses, breaking_changes
+        for path, item in base_map.items():
+            base_item = _path_item(doc_base, item)
+            if path not in curr_map:
+                for method in base_item:
+                    if method.lower() in METHODS:
+                        removed_ops.append(f"{method.upper()} {path}")
+                continue
+            curr_item = _path_item(doc_curr, curr_map.get(path, {}))
+            for method, op in base_item.items():
+                if method.lower() not in METHODS:
+                    continue
+                if method not in curr_item:
+                    removed_ops.append(f"{method.upper()} {path}")
+                    continue
+                curr_op = curr_item.get(method, {}) if isinstance(curr_item, dict) else {}
+                if not isinstance(op, dict) or not isinstance(curr_op, dict):
+                    continue
+                # Required parameters added
+                base_params = {p.get("name"): p for p in (op.get("parameters") or []) if isinstance(p, dict)}
+                curr_params = {p.get("name"): p for p in (curr_op.get("parameters") or []) if isinstance(p, dict)}
+                for name, p in curr_params.items():
+                    if name not in base_params and p.get("required"):
+                        breaking_changes.append(f"required parameter {name} added to {method.upper()} {path}")
+                # Request body required fields added
+                base_schema = (op.get("requestBody", {}) or {}).get("content", {}).get("application/json", {}).get("schema", {}) or {}
+                curr_schema = (curr_op.get("requestBody", {}) or {}).get("content", {}).get("application/json", {}).get("schema", {}) or {}
+                for f in (curr_schema.get("required") or []):
+                    if f not in (base_schema.get("required") or []):
+                        breaking_changes.append(f"required field {f} added to request body of {method.upper()} {path}")
+                # Request body type changes
+                if _schema_type(base_schema) and _schema_type(curr_schema) and _schema_type(base_schema) != _schema_type(curr_schema):
+                    breaking_changes.append(f"request body type changed in {method.upper()} {path}")
+                # Response codes removed
+                base_responses = op.get("responses", {}) or {}
+                curr_responses = curr_op.get("responses", {}) or {}
+                for code in base_responses:
+                    if code not in curr_responses:
+                        removed_responses.append(f"response {code} removed from {method.upper()} {path}")
+                # Response schema type changes (status 200)
+                for code in base_responses:
+                    if code in curr_responses:
+                        b_s = (base_responses[code] or {}).get("content", {}).get("application/json", {}).get("schema", {}) or {}
+                        c_s = (curr_responses[code] or {}).get("content", {}).get("application/json", {}).get("schema", {}) or {}
+                        if _schema_type(b_s) and _schema_type(c_s) and _schema_type(b_s) != _schema_type(c_s):
+                            breaking_changes.append(f"response {code} schema type changed in {method.upper()} {path}")
+
+    compare_ops("paths", base_paths, curr_paths, baseline_raw, current_raw)
+    compare_ops("webhooks", base_webhooks, curr_webhooks, baseline_raw, current_raw)
+
+    # MCP tool schemas: report removed tool names.
+    if base_tools or curr_tools:
+        base_tool_names = {t.get("name") for t in base_tools if isinstance(t, dict)}
+        curr_tool_names = {t.get("name") for t in curr_tools if isinstance(t, dict)}
+        for name in base_tool_names - curr_tool_names:
+            removed_ops.append(f"tool {name}")
+
+    all_breaking = removed_ops + removed_responses + breaking_changes
+    report = {
+        "removed_operations": removed_ops,
+        "removed_responses": removed_responses,
+        "breaking_changes": breaking_changes,
+        "breaking": bool(all_breaking),
+    }
+    print(json.dumps(report, indent=2))
+    if all_breaking:
+        return 1
+    return 0
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     """Analyse every route without starting a server.
 
@@ -207,6 +334,12 @@ def build_parser() -> argparse.ArgumentParser:
     openapi_parser.add_argument("app")
     openapi_parser.add_argument("-o", "--output")
     openapi_parser.set_defaults(func=_cmd_openapi)
+
+    diff_parser = sub.add_parser("openapi-diff", help="compare two OpenAPI documents")
+    diff_parser.add_argument("baseline", help="baseline OpenAPI JSON file")
+    diff_parser.add_argument("current", help="current OpenAPI JSON file")
+    diff_parser.add_argument("--json", action="store_true")
+    diff_parser.set_defaults(func=_cmd_openapi_diff)
 
     check_parser = sub.add_parser("check", help="validate every route without serving")
     check_parser.add_argument("app")
